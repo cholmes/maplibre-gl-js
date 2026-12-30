@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Cloud-Native Map document</title>
+    <meta charset='utf-8'>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel='stylesheet' href='../../dist/maplibre-gl.css' />
+    <script src="https://unpkg.com/pmtiles@3.2.0/dist/pmtiles.js"></script>
+    <style>
+        body { margin: 0; padding: 0; font: 13px/1.4 system-ui, sans-serif; }
+        html, body, #map { height: 100%; }
+        #panel {
+            position: absolute; top: 10px; left: 10px; width: 300px; max-height: calc(100% - 20px);
+            overflow: auto; background: #fff; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,.3);
+            padding: 10px; z-index: 1;
+        }
+        #panel h2 { font-size: 13px; margin: 12px 0 4px; text-transform: uppercase; letter-spacing: .04em; color: #666; }
+        #panel h2:first-child { margin-top: 0; }
+        #panel label { display: block; margin: 2px 0; }
+        #panel select, #panel #document-url { width: 100%; box-sizing: border-box; }
+        #panel label input { width: auto; margin-right: 4px; }
+        #warnings:empty { display: none; }
+        #warnings li { color: #a33; margin-bottom: 4px; }
+        .legend-row { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+        .legend-swatch { width: 18px; height: 12px; border: 1px solid #999; flex: none; }
+        .group { border-left: 2px solid #ddd; padding-left: 6px; margin: 4px 0; }
+        .group > strong { color: #555; font-weight: 600; }
+    </style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+    <h2>Document</h2>
+    <select id="document-picker"></select>
+    <input id="document-url" placeholder="…or a .map.json URL, then Enter" />
+    <h2 id="map-title"></h2>
+    <div id="map-description"></div>
+    <h2>Layers</h2>
+    <div id="switcher"></div>
+    <h2>Legend</h2>
+    <div id="legend"></div>
+    <ul id="warnings"></ul>
+</div>
+
+<script type="module">
+    import * as maplibregl from '../../dist/maplibre-gl-dev.mjs';
+
+    maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);
+
+    const LIBERTY = 'https://tiles.openfreemap.org/styles/liberty';
+
+    const documents = {
+        'Earthquakes over a vector basemap': {
+            map_version: '0.1.0',
+            type: 'Map',
+            id: 'earthquakes',
+            title: 'Significant earthquakes, 1970\u20132015',
+            description: 'A GeoJSON overlay below the basemap labels, which is the default slot.',
+            view: {center: [0, 20], zoom: 1.2},
+            basemap: {id: 'basemap', source: {type: 'maplibre-style', href: LIBERTY}},
+            layers: [{
+                id: 'earthquakes',
+                title: 'Earthquakes',
+                attribution: 'USGS',
+                source: {type: 'geojson', href: '../../docs/assets/earthquakes.geojson'},
+                style: {
+                    layers: [{
+                        id: 'circles',
+                        type: 'circle',
+                        paint: {
+                            'circle-color': ['interpolate', ['linear'], ['get', 'mag'], 5, '#fed976', 8, '#bd0026'],
+                            'circle-radius': ['interpolate', ['linear'], ['get', 'mag'], 5, 3, 8, 12],
+                            'circle-stroke-color': '#ffffff',
+                            'circle-stroke-width': 0.5
+                        }
+                    }]
+                },
+                opacity: 0.85,
+                popup: {attributes: ['place', 'mag', 'time']},
+                legend: {
+                    title: 'Magnitude',
+                    entries: [
+                        {label: 'Shallow \u2192 deep', symbol: {type: 'gradient', stops: [{color: '#fed976', value: 5}, {color: '#bd0026', value: 8}]}}
+                    ]
+                }
+            }]
+        },
+
+        'PMTiles over basemap labels': {
+            map_version: '0.1.0',
+            type: 'Map',
+            id: 'firenze',
+            title: 'Firenze land use',
+            description: 'A PMTiles vector layer in the above-labels slot, so it draws over the basemap\u2019s place names.',
+            view: {center: [11.2558, 43.7696], zoom: 13},
+            basemap: {id: 'basemap', source: {type: 'maplibre-style', href: LIBERTY}},
+            layers: [{
+                id: 'landuse',
+                title: 'Land use',
+                attribution: '\u00a9 OpenStreetMap contributors',
+                slot: 'above-labels',
+                opacity: 0.5,
+                source: {
+                    type: 'pmtiles',
+                    href: 'https://pmtiles.io/protomaps(vector)ODbL_firenze.pmtiles',
+                    data_type: 'vector',
+                    source_layers: ['landuse']
+                },
+                style: {
+                    layers: [{
+                        id: 'fill',
+                        type: 'fill',
+                        'source-layer': 'landuse',
+                        paint: {'fill-color': 'steelblue'}
+                    }]
+                },
+                legend: {entries: [{label: 'Land use', symbol: {type: 'fill', color: 'steelblue'}}]}
+            }]
+        },
+
+        'Exclusive group over a raster basemap': {
+            map_version: '0.1.0',
+            type: 'Map',
+            id: 'exclusive',
+            title: 'Two dates, one at a time',
+            description: 'An exclusive group: the last visible member wins when the map loads.',
+            attribution: 'Composed for the map-document debug page',
+            extent: {bbox: [-125, 24, -66, 50], minzoom: 2, maxzoom: 10},
+            basemap: {
+                id: 'osm',
+                title: 'OpenStreetMap',
+                attribution: '\u00a9 OpenStreetMap contributors',
+                source: {type: 'xyz', href: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', format: 'png', max_tile_zoom: 19}
+            },
+            groups: [{id: 'quakes', title: 'Magnitude band', visibility_mode: 'exclusive'}],
+            layers: [
+                {
+                    id: 'strong',
+                    title: 'Magnitude \u2265 7',
+                    group: 'quakes',
+                    source: {type: 'geojson', href: '../../docs/assets/earthquakes.geojson'},
+                    style: {layers: [{id: 'circles', type: 'circle', filter: ['>=', ['get', 'mag'], 7], paint: {'circle-color': '#bd0026', 'circle-radius': 5}}]}
+                },
+                {
+                    id: 'moderate',
+                    title: 'Magnitude < 7',
+                    group: 'quakes',
+                    source: {type: 'geojson', href: '../../docs/assets/earthquakes.geojson'},
+                    style: {layers: [{id: 'circles', type: 'circle', filter: ['<', ['get', 'mag'], 7], paint: {'circle-color': '#fd8d3c', 'circle-radius': 4}}]}
+                }
+            ]
+        },
+
+        'maplibre: vendor extension': {
+            map_version: '0.1.0',
+            type: 'Map',
+            id: 'globe',
+            title: 'A globe with a sky',
+            description: 'Everything the core specification leaves out, under the maplibre: prefix.',
+            extensions: ['https://cholmes.github.io/cng-map-spec/extensions/maplibre/v0.1.0/schema.json'],
+            view: {center: [10, 45], zoom: 2},
+            basemap: {id: 'basemap', source: {type: 'maplibre-style', href: LIBERTY}},
+            'maplibre:projection': {type: 'globe'},
+            'maplibre:sky': {
+                'sky-color': '#0a1a3c',
+                'horizon-color': '#9ab8e0',
+                'fog-color': '#ffffff',
+                'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 6, 0]
+            },
+            'maplibre:light': {anchor: 'map', intensity: 0.3},
+            layers: []
+        },
+
+        'Skipped source types': {
+            map_version: '0.1.0',
+            type: 'Map',
+            id: 'skips',
+            title: 'What this renderer cannot read',
+            description: 'Every layer here names a format MapLibre does not speak. The map still opens.',
+            view: {center: [9.75, 48.2], zoom: 8},
+            basemap: {id: 'basemap', source: {type: 'maplibre-style', href: LIBERTY}},
+            layers: [
+                {id: 'fields', title: 'GeoParquet', source: {type: 'geoparquet', href: 'https://data.example.com/fields.parquet'}},
+                {id: 'wms', title: 'WMS', source: {type: 'wms', href: 'https://ows.example.com/wms', layers: ['topo']}},
+                {id: 'tiles', title: 'OGC API \u2014 Tiles', source: {type: 'ogc-tiles', href: 'https://ows.example.com/collections/topo/tiles/WebMercatorQuad'}}
+            ]
+        }
+    };
+
+    const map = new maplibregl.Map({container: 'map', style: {version: 8, sources: {}, layers: []}, hash: false});
+    map.addControl(new maplibregl.NavigationControl());
+    map.addControl(new maplibregl.GlobeControl());
+
+    const picker = document.getElementById('document-picker');
+    for (const name of Object.keys(documents)) {
+        picker.add(new Option(name, name));
+    }
+
+    let current = null;
+
+    /** Shows one document and rebuilds the panel around what it turned into. */
+    async function show(doc, baseUrl) {
+        current = await maplibregl.applyMapDocument(map, doc, {baseUrl});
+        document.getElementById('map-title').textContent = current.document.title ?? '';
+        document.getElementById('map-description').textContent = current.document.description ?? '';
+        renderWarnings(current.warnings);
+        renderSwitcher(current);
+        renderLegend(current);
+        console.log('built style', current.style);
+    }
+
+    function renderWarnings(warnings) {
+        const list = document.getElementById('warnings');
+        list.innerHTML = '';
+        for (const warning of warnings) {
+            const item = document.createElement('li');
+            item.textContent = warning.layerId ? `${warning.layerId}: ${warning.message}` : warning.message;
+            list.append(item);
+        }
+    }
+
+    /** A layer switcher built from the returned layer states: groups in order, then ungrouped layers. */
+    function renderSwitcher(result) {
+        const host = document.getElementById('switcher');
+        host.innerHTML = '';
+
+        const groups = result.document.groups ?? [];
+        for (const group of groups) {
+            const members = result.layers.filter(layer => layer.group === group.id);
+            if (!members.length) continue;
+
+            const box = document.createElement('div');
+            box.className = 'group';
+            const heading = document.createElement('strong');
+            heading.textContent = group.title ?? group.id;
+            box.append(heading);
+            for (const layer of [...members].reverse()) box.append(toggle(layer, group));
+            host.append(box);
+        }
+
+        const grouped = new Set(groups.map(group => group.id));
+        const ungrouped = result.layers.filter(layer => !grouped.has(layer.group));
+        for (const layer of [...ungrouped].reverse()) host.append(toggle(layer, null));
+    }
+
+    function toggle(layer, group) {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        input.type = group?.visibility_mode === 'exclusive' ? 'radio' : 'checkbox';
+        input.name = group ? `group-${group.id}` : layer.id;
+        input.checked = layer.visible;
+        input.addEventListener('change', () => {
+            if (group?.visibility_mode === 'exclusive') {
+                for (const sibling of current.layers.filter(candidate => candidate.group === group.id)) {
+                    setVisible(sibling, sibling === layer);
+                }
+            } else {
+                setVisible(layer, input.checked);
+            }
+            renderLegend(current);
+        });
+        label.append(input, ` ${layer.title}`);
+        return label;
+    }
+
+    function setVisible(layer, visible) {
+        layer.visible = visible;
+        for (const id of layer.styleLayerIds) {
+            map.setLayoutProperty(id, 'visibility', visible ? 'visible' : 'none');
+        }
+    }
+
+    /** The map's own legend first, then the legends of the layers that are visible. */
+    function renderLegend(result) {
+        const host = document.getElementById('legend');
+        host.innerHTML = '';
+
+        const legends = [result.document.legend, ...result.layers.filter(layer => layer.visible).map(layer => layer.legend)];
+        for (const legend of legends.filter(Boolean)) {
+            if (legend.title) {
+                const title = document.createElement('div');
+                title.innerHTML = `<em>${legend.title}</em>`;
+                host.append(title);
+            }
+            for (const entry of legend.entries) host.append(legendRow(entry));
+        }
+    }
+
+    function legendRow(entry) {
+        const row = document.createElement('div');
+        row.className = 'legend-row';
+        const swatch = document.createElement('span');
+        swatch.className = 'legend-swatch';
+        const symbol = entry.symbol;
+
+        if (symbol.type === 'gradient') {
+            swatch.style.background = `linear-gradient(to right, ${symbol.stops.map(stop => stop.color).join(', ')})`;
+        } else if (symbol.type === 'line') {
+            swatch.style.background = 'none';
+            swatch.style.borderTop = `${symbol.width ?? 2}px solid ${symbol.color}`;
+        } else if (symbol.type === 'image') {
+            swatch.style.background = `center/contain no-repeat url(${symbol.href})`;
+        } else {
+            swatch.style.background = symbol.color;
+            swatch.style.borderRadius = symbol.type === 'circle' ? '50%' : '0';
+        }
+
+        row.append(swatch, entry.label);
+        return row;
+    }
+
+    /** Popups for the layers whose document said what to show, wired once per style load. */
+    map.on('style.load', () => {
+        if (!current) return;
+        for (const layer of current.layers.filter(candidate => candidate.popup)) {
+            const event = layer.popup.trigger === 'hover' ? 'mousemove' : 'click';
+            for (const id of layer.styleLayerIds) {
+                map.on(event, id, e => {
+                    const properties = e.features[0].properties;
+                    const rows = layer.popup.attributes
+                        .map(name => `<div><strong>${name}</strong>: ${properties[name] ?? ''}</div>`)
+                        .join('');
+                    new maplibregl.Popup().setLngLat(e.lngLat).setHTML(rows).addTo(map);
+                });
+            }
+        }
+    });
+
+    picker.addEventListener('change', () => show(documents[picker.value], location.href));
+    document.getElementById('document-url').addEventListener('keydown', event => {
+        if (event.key === 'Enter') show(event.target.value.trim());
+    });
+
+    show(documents[picker.value], location.href);
+</script>
+</body>
+</html>

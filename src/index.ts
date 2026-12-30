@@ -49,6 +49,10 @@ import {TwoFingersTouchPitchHandler, TwoFingersTouchRotateHandler, TwoFingersTou
 import {createTileMesh, type CreateTileMeshOptions, type IndicesType, type TileMesh} from './util/create_tile_mesh.ts';
 import {GPUInitializationError} from './util/gpu_initialization_error.ts';
 import {EXTENT} from './data/extent.ts';
+import {applyMapDocument, type ApplyMapDocumentOptions, type MapDocumentResult} from './map_document/apply_map_document.ts';
+import {buildMapDocumentStyle, mergeMapDocument, type MapDocumentOptions, type MapDocumentResources} from './map_document/build_style.ts';
+import {isMapDocument, MAP_DOCUMENT_VERSION, type BuiltMapDocument, type MapDocumentExtent, type MapDocumentGroup, type MapDocumentLayer, type MapDocumentLayerState, type MapDocumentLegend, type MapDocumentLink, type MapDocumentPopup, type MapDocumentProvenance, type MapDocumentSource, type MapDocumentSpecification, type MapDocumentStyle, type MapDocumentView, type MapDocumentWarning} from './map_document/map_document.ts';
+import {MAPLIBRE_EXTENSION_SCHEMA, type MapLibreMapDocumentExtension, type MapLibreMapDocumentLayerExtension, type MapLibreTerrainExtension} from './map_document/maplibre_extension.ts';
 
 import type {Dispatcher} from './util/dispatcher.ts';
 import type {MessageType, ActorMessage, RequestResponseMessageMap} from './util/actor_messages.ts';
@@ -459,5 +463,32 @@ export {
     restoreNow,
     isTimeFrozen,
     getGlobalDispatcher,
-    EXTENT
+    EXTENT,
+    applyMapDocument,
+    buildMapDocumentStyle,
+    mergeMapDocument,
+    isMapDocument,
+    MAP_DOCUMENT_VERSION,
+    MAPLIBRE_EXTENSION_SCHEMA,
+    type ApplyMapDocumentOptions,
+    type BuiltMapDocument,
+    type MapDocumentExtent,
+    type MapDocumentGroup,
+    type MapDocumentLayer,
+    type MapDocumentLayerState,
+    type MapDocumentLegend,
+    type MapDocumentLink,
+    type MapDocumentOptions,
+    type MapDocumentPopup,
+    type MapDocumentProvenance,
+    type MapDocumentResources,
+    type MapDocumentResult,
+    type MapDocumentSource,
+    type MapDocumentSpecification,
+    type MapDocumentStyle,
+    type MapDocumentView,
+    type MapDocumentWarning,
+    type MapLibreMapDocumentExtension,
+    type MapLibreMapDocumentLayerExtension,
+    type MapLibreTerrainExtension
 };

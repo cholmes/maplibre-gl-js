@@ -1,5 +1,6 @@
 ## main
 ### ✨ Features and improvements
+- Add `applyMapDocument` to render a Cloud-Native Map document: a basemap, overlays, a view and navigation limits from one JSON file
 - _...Add new stuff here..._
 
 ### 🐞 Bug fixes
