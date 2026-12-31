@@ -10,10 +10,12 @@ export const MAP_DOCUMENT_VERSION = '0.1.0';
  */
 export type MapDocumentView = {
     /** `[longitude, latitude]` in WGS 84. */
-    center: [number, number];
-    zoom: number;
+    center?: [number, number];
+    zoom?: number;
     bearing?: number;
     pitch?: number;
+    /** An extent to open framed, in the 4- or 6-number form; it wins over `center` and `zoom`. */
+    bbox?: number[];
 };
 
 /**

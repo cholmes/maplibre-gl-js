@@ -65,6 +65,15 @@ function applyView(map: MapLibreMap, doc: MapDocumentSpecification): void {
         return;
     }
 
+    // The specification: a view's `bbox` wins over its `center` and `zoom` when both are given.
+    if (doc.view.bbox) {
+        map.fitBounds(bboxToBounds(doc.view.bbox), {animate: false});
+        if (doc.view.bearing !== undefined || doc.view.pitch !== undefined) {
+            map.jumpTo({bearing: doc.view.bearing ?? 0, pitch: doc.view.pitch ?? 0});
+        }
+        return;
+    }
+
     map.jumpTo({
         center: doc.view.center,
         zoom: doc.view.zoom,

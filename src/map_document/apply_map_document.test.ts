@@ -33,6 +33,14 @@ describe('applyMapDocument', () => {
         expect(map.getPitch()).toBeCloseTo(45);
     });
 
+    test('frames the view bbox, which wins over center and zoom', async () => {
+        await applyMapDocument(map, createDocument({view: {center: [0, 0], zoom: 1, bbox: [-125, 24, -66, 50]}}));
+
+        expect(map.getCenter().lng).toBeCloseTo(-95.5);
+        expect(map.getCenter().lat).toBeGreaterThan(30);
+        expect(map.getZoom()).toBeGreaterThan(1);
+    });
+
     test('applies the extent as navigation limits, both zoom bounds inclusive', async () => {
         await applyMapDocument(map, createDocument({extent: {bbox: [9, 47.7, 10.5, 48.7], minzoom: 7, maxzoom: 16}}));
 
