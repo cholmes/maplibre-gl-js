@@ -32,6 +32,7 @@ const TAGS = new Set([
     'gl-style-clients',
     'whole-style-clients',
     'interleaving-clients',
+    'unified-portrayal-clients',
     'nested-stylesheet-clients',
     'camera-bbox-clients',
     'limit-enforcing-clients',
