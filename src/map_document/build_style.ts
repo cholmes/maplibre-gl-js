@@ -69,8 +69,16 @@ const UNSUPPORTED_SOURCE_TYPES: Record<string, string> = {
     flatgeobuf: 'FlatGeobuf is not readable by MapLibre GL JS; publish a PMTiles or GeoJSON delivery of the same data as well.',
     wms: 'WMS is not a MapLibre source type; an `xyz` or `tilejson` delivery of the same imagery would render.',
     wmts: 'WMTS is not a MapLibre source type; an `xyz` or `tilejson` delivery of the same imagery would render.',
-    'ogc-tiles': 'OGC API \u2014 Tiles needs the tileset document read and its template substituted, which this renderer does not do.'
+    'ogc-tiles': 'OGC API \u2014 Tiles needs the tileset document read and its templated `item` link substituted, which this renderer does not do; a tile path guessed from `href` is not a conforming substitute.'
 };
+
+/**
+ * The tile matrix sets whose ids are the zoom level and whose rows run north to south, so that
+ * rewriting `{tileMatrix}/{tileRow}/{tileCol}` to `{z}/{y}/{x}` and handing the result to an XYZ
+ * reader puts the tiles where they belong. Any other set needs a real tile-matrix-set
+ * implementation, and the specification lets a client without one skip the layer naming the set.
+ */
+const WEB_MERCATOR_QUAD_LIKE = new Set(['WebMercatorQuad', 'GoogleMapsCompatible']);
 
 /**
  * The authority codes this renderer draws without reprojecting anything. `102100` is Esri's code for
@@ -220,6 +228,12 @@ function expandServers(href: string, servers?: string[]): string[] {
 function unreadableReason(source: MapDocumentSource): string | undefined {
     if (source.type === 'local') {
         return `the data is the local file \`${source.name ?? 'unnamed'}\`, which the document does not carry.`;
+    }
+
+    // A set outside WebMercatorQuad's family cannot be rewritten to XYZ at all, so a reader is owed
+    // the set's name rather than the generic message about the tileset document.
+    if (source.type === 'ogc-tiles' && source.tile_matrix_set && !WEB_MERCATOR_QUAD_LIKE.has(source.tile_matrix_set)) {
+        return `the tileset's \`tile_matrix_set\` is \`${source.tile_matrix_set}\`, which this renderer has no tile-matrix-set implementation for.`;
     }
 
     const unsupported = UNSUPPORTED_SOURCE_TYPES[source.type];
@@ -661,9 +675,18 @@ export function mergeMapDocument(
         const named = delivery.type === 'pmtiles' || delivery.type === 'tilejson' || (delivery.type === 'xyz' && delivery.format === 'mvt');
         const restriction = delivery.source_layers;
         const styleLayerIds: string[] = [];
+        const unbound: string[] = [];
 
         for (const original of styleLayers) {
-            if (named && restriction && !restriction.includes(original['source-layer'])) continue;
+            // `source_layers` is authoritative and restricts binding without anything being fetched —
+            // but it says which of the data's layers are in play, not that a style layer must name
+            // one. A style layer naming no `source-layer` at all is therefore kept: it is the
+            // *unbound* layer that loses the map, and dropping it is the reading that empties a map.
+            const sourceLayer = original['source-layer'];
+            if (named && restriction && sourceLayer !== undefined && !restriction.includes(sourceLayer)) {
+                unbound.push(original.id);
+                continue;
+            }
 
             const styleLayer = structuredClone<LayerSpecification>(original);
             styleLayer.id = `${layer.id}:${original.id}`;
@@ -675,6 +698,15 @@ export function mergeMapDocument(
 
             slot.push(styleLayer);
             styleLayerIds.push(styleLayer.id);
+        }
+
+        // A reader who sees less than the stylesheet promised should learn it was `source_layers`
+        // and not the style; the count is what the specification asks a client to report.
+        if (unbound.length) {
+            warnings.push({
+                layerId: layer.id,
+                message: `\`source_layers\` left ${unbound.length} of the stylesheet's layers unbound (${unbound.map(id => `\`${id}\``).join(', ')}); they name source-layers it does not list.`
+            });
         }
 
         if (stylesheet?.sprite) sprites.push(...coerceSprite(stylesheet.sprite, layer.id));

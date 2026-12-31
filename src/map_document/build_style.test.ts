@@ -407,6 +407,71 @@ describe('mergeMapDocument', () => {
         expect(style.sources.coffee).toEqual({type: 'vector', url: 'pmtiles://https://data.example.com/coffee.pmtiles', attribution: undefined});
     });
 
+    test('keeps a style layer that names no source-layer under a source_layers restriction', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([{
+            id: 'coffee',
+            source: {type: 'pmtiles', href: 'https://data.example.com/coffee.pmtiles', data_type: 'vector', source_layers: ['shops']},
+            style: {
+                layers: [
+                    {id: 'shops', type: 'circle', source: 'data', 'source-layer': 'shops'},
+                    {id: 'roasters', type: 'circle', source: 'data', 'source-layer': 'roasters'},
+                    {id: 'anything', type: 'circle', source: 'data'}
+                ]
+            }
+        }]);
+
+        const {style, layers} = mergeMapDocument(doc);
+
+        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:shops', 'coffee:anything']);
+        expect(layers[0].status).toBe('approximated');
+        expect(layers[0].reason).toMatch(/`source_layers` left 1 of the stylesheet's layers unbound \(`roasters`\)/);
+    });
+
+    test('says nothing about unbound layers when source_layers admits every one of them', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([{
+            id: 'coffee',
+            source: {type: 'pmtiles', href: 'https://data.example.com/coffee.pmtiles', data_type: 'vector', source_layers: ['shops']},
+            style: {layers: [{id: 'shops', type: 'circle', source: 'data', 'source-layer': 'shops'}]}
+        }]);
+
+        const {layers, warnings} = mergeMapDocument(doc);
+
+        expect(warnings).toEqual([]);
+        expect(layers[0].status).toBe('loaded');
+    });
+
+    test('skips an ogc-tiles layer rather than guessing a tile path from its href', () => {
+        const doc = createDocument([{
+            id: 'basins',
+            source: {type: 'ogc-tiles', href: 'https://api.example.com/collections/basins/tiles/WebMercatorQuad', data_type: 'vector'}
+        }]);
+
+        const {style, layers} = mergeMapDocument(doc);
+
+        expect(style.sources).toEqual({});
+        expect(layers[0].status).toBe('skipped');
+        expect(layers[0].reason).toMatch(/templated `item` link/);
+    });
+
+    test('names the tile matrix set when skipping an ogc-tiles layer that is not WebMercatorQuad', () => {
+        const doc = createDocument([{
+            id: 'basins',
+            source: {
+                type: 'ogc-tiles',
+                href: 'https://api.example.com/collections/basins/tiles/WorldCRS84Quad',
+                data_type: 'vector',
+                tile_matrix_set: 'WorldCRS84Quad'
+            }
+        }]);
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers[0].status).toBe('skipped');
+        expect(layers[0].reason).toMatch(/`WorldCRS84Quad`/);
+    });
+
     test('skips a pmtiles layer when no pmtiles protocol is registered', () => {
         removeProtocol('pmtiles');
         const doc = createDocument([{
