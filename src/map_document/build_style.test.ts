@@ -378,6 +378,108 @@ describe('mergeMapDocument', () => {
         expect(warnings[0]).toEqual({layerId: 'fields', message: expect.stringContaining('GeoParquet is not readable')});
     });
 
+    test('draws an unreadable primary source from the alternate delivery of the same data', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([{
+            id: 'counties',
+            source: {
+                type: 'geoparquet',
+                href: 'https://data.example.com/counties.parquet',
+                alternates: [
+                    {type: 'pmtiles', href: 'https://data.example.com/counties.pmtiles', data_type: 'vector', source_layers: ['counties'], purpose: 'faster'},
+                    {type: 'tilejson', href: 'https://tiles.example.com/counties.json', data_type: 'vector', purpose: 'fallback'}
+                ]
+            },
+            style: {layers: [{id: 'income', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+        }]);
+
+        const {style, layers, warnings} = mergeMapDocument(doc);
+
+        expect(style.sources.counties).toEqual({type: 'vector', url: 'pmtiles://https://data.example.com/counties.pmtiles', attribution: undefined});
+        expect(style.layers.map(layer => layer.id)).toEqual(['counties:income']);
+        expect(layers.map(layer => layer.id)).toEqual(['counties']);
+        expect(warnings).toEqual([{layerId: 'counties', message: 'Drawn from the `pmtiles` delivery; `geoparquet` is not readable by MapLibre GL JS.'}]);
+    });
+
+    test('takes the chosen delivery\'s own fields, not the canonical source\'s', () => {
+        const doc = createDocument([{
+            id: 'counties',
+            source: {
+                type: 'geoparquet',
+                href: 'https://data.example.com/counties.parquet',
+                alternates: [{type: 'xyz', href: 'https://tiles.example.com/{z}/{x}/{y}.pbf', format: 'mvt', max_tile_zoom: 12}]
+            },
+            style: {layers: [{id: 'income', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+        }]);
+
+        const {style} = mergeMapDocument(doc);
+
+        expect(style.sources.counties).toMatchObject({type: 'vector', tiles: ['https://tiles.example.com/{z}/{x}/{y}.pbf'], maxzoom: 12});
+        expect(style.layers[0]['source-layer']).toBe('counties');
+    });
+
+    test('prefers a faster alternate to a later plain one when the primary cannot be read', () => {
+        const doc = createDocument([{
+            id: 'counties',
+            source: {
+                type: 'flatgeobuf',
+                href: 'https://data.example.com/counties.fgb',
+                alternates: [
+                    {type: 'tilejson', href: 'https://slow.example.com/counties.json', data_type: 'vector'},
+                    {type: 'tilejson', href: 'https://fast.example.com/counties.json', data_type: 'vector', purpose: 'faster'}
+                ]
+            },
+            style: {layers: [{id: 'income', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+        }]);
+
+        const {style} = mergeMapDocument(doc);
+
+        expect(style.sources.counties).toEqual({type: 'vector', url: 'https://fast.example.com/counties.json', attribution: undefined});
+    });
+
+    test('keeps a readable primary source rather than a faster alternate', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([{
+            id: 'counties',
+            source: {
+                type: 'pmtiles',
+                href: 'https://data.example.com/counties.pmtiles',
+                data_type: 'vector',
+                source_layers: ['counties'],
+                alternates: [{type: 'tilejson', href: 'https://tiles.example.com/counties.json', data_type: 'vector', purpose: 'faster'}]
+            },
+            style: {layers: [{id: 'income', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+        }]);
+
+        const {style, warnings} = mergeMapDocument(doc);
+
+        expect(style.sources.counties).toEqual({type: 'vector', url: 'pmtiles://https://data.example.com/counties.pmtiles', attribution: undefined});
+        expect(warnings).toEqual([]);
+    });
+
+    test('skips a layer whose every delivery is unreadable with one warning naming what was tried', () => {
+        const doc = createDocument([{
+            id: 'counties',
+            source: {
+                type: 'geoparquet',
+                href: 'https://data.example.com/counties.parquet',
+                alternates: [
+                    {type: 'flatgeobuf', href: 'https://data.example.com/counties.fgb'},
+                    {type: 'wms', href: 'https://wms.example.com/', layers: ['counties'], purpose: 'fallback'}
+                ]
+            },
+            style: {layers: [{id: 'income', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+        }]);
+
+        const {style, warnings} = mergeMapDocument(doc);
+
+        expect(style.layers).toEqual([]);
+        expect(warnings).toEqual([{
+            layerId: 'counties',
+            message: expect.stringContaining('No alternate delivery is readable either (tried `geoparquet`, `flatgeobuf`, `wms`).')
+        }]);
+    });
+
     test('gives a geojson layer with no style a default portrayal', () => {
         const doc = createDocument([{id: 'coffee', source: {type: 'geojson', data: {type: 'FeatureCollection', features: []}}}]);
 

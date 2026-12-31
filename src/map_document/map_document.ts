@@ -75,6 +75,18 @@ export type MapDocumentSource = {
     layer?: string;
     /** For `ogc-tiles` and `wmts`. */
     tile_matrix_set?: string;
+    /**
+     * Why this delivery exists. The containing source is `primary` by definition and need not say
+     * so; the purposes that take less of the data, or a picture of it, are the ones a client is
+     * asked not to prefer over a delivery it reads natively.
+     */
+    purpose?: 'primary' | 'faster' | 'fallback' | 'lower-fidelity' | 'rendered';
+    /**
+     * Other deliveries of the same data, in the author's order of preference after this source. Each
+     * entry is a source object in its own right, carries no `alternates` of its own, and delivers
+     * the same content — so the layer's `style` applies to whichever one a client renders.
+     */
+    alternates?: MapDocumentSource[];
     [renderParameter: string]: unknown;
 };
 

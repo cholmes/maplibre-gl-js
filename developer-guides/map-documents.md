@@ -67,6 +67,18 @@ Native: `maplibre-style` (whole, as a basemap or as one overlay), `xyz` raster a
 `geojson`. Through a protocol, if one is registered: `pmtiles`, `cog`. Skipped with a warning:
 `geoparquet`, `flatgeobuf`, `wms`, `wmts`, `ogc-tiles`.
 
+A source may also list `alternates`: other deliveries of the same data, each a source object in its
+own right. When the canonical source is one this renderer cannot read — an unsupported format, or
+`pmtiles`/`cog` with no protocol registered — the alternates are walked and the first readable one is
+built instead, with an informational warning naming both. The walk takes a `faster` entry ahead of
+the author's order, a `fallback` after it and a `lower-fidelity` or `rendered` one last; a readable
+canonical source is always preferred, because the specification says a client takes the first
+delivery it renders natively and nothing here can measure a `faster` claim. The chosen delivery's own
+`href`, `data_type`, `source_layers` and `format` drive the build, as the specification requires,
+while the layer's style applies unchanged — the deliveries are the same data. Only *choice* is
+implemented, not *failover*: a chosen delivery that 404s is a source error like any other, which the
+specification permits.
+
 Skipping is the specification's rule, not a shortcut — a client that cannot read a format tells the
 user and renders the rest. Nothing in `applyMapDocument` throws except a document that is not one.
 Warnings come back in the result rather than through `map.fire`, because they are facts about the

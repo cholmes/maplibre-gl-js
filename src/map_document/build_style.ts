@@ -12,6 +12,7 @@ import type {
     BuiltMapDocument,
     MapDocumentLayer,
     MapDocumentLayerState,
+    MapDocumentSource,
     MapDocumentSpecification,
     MapDocumentWarning
 } from './map_document.ts';
@@ -70,6 +71,40 @@ const UNSUPPORTED_SOURCE_TYPES: Record<string, string> = {
     'ogc-tiles': 'OGC API \u2014 Tiles needs the tileset document read and its template substituted, which this renderer does not do.'
 };
 
+/**
+ * What a protocol-backed source type needs registered, with what a reader should be told when it is
+ * not. A protocol is registered at run time, so readability here is a fact about the client rather
+ * than about the format.
+ */
+const PROTOCOL_SOURCE_TYPES: Record<string, {protocol: string; message: string}> = {
+    pmtiles: {
+        protocol: 'pmtiles://',
+        message: 'no `pmtiles` protocol is registered. Call `addProtocol(\'pmtiles\', new pmtiles.Protocol().tile)` before applying the document.'
+    },
+    cog: {
+        protocol: 'cog://',
+        message: 'no `cog` protocol is registered. Register one (for example `@geomatico/maplibre-cog-protocol`) to render Cloud-Optimized GeoTIFFs.'
+    }
+};
+
+/**
+ * How far down the list of deliveries a `purpose` pushes an alternate.
+ *
+ * The specification orders `alternates` by author preference and offers `size` as the only ground
+ * for reordering, but it also says choice SHOULD weigh `purpose`: a client SHOULD NOT prefer a
+ * `lower-fidelity` or a `rendered` entry over one it reads natively, because those two change what
+ * the reader sees. It is silent on whether a `faster` entry may be taken ahead of a plain one, so
+ * that case takes the author at their word — `faster` promises the same content — while `fallback`
+ * sorts after the plain entries, which is what its own definition says it is for.
+ */
+const DELIVERY_PURPOSE_RANK: Record<string, number> = {
+    faster: 0,
+    primary: 1,
+    fallback: 2,
+    'lower-fidelity': 3,
+    rendered: 3
+};
+
 /** The fields of a basemap style document that a map document overrides, so that it ignores them. */
 const BASEMAP_IGNORED_KEYS = ['center', 'zoom', 'bearing', 'pitch', 'roll', 'elevation', 'terrain', 'sky', 'light', 'projection'] as const;
 
@@ -124,8 +159,7 @@ export function labelBoundaryIndex(layers: LayerSpecification[]): number {
  * fallback is that a layer carrying a style was meant to draw data, since the specification forbids
  * a style where the source delivers imagery.
  */
-export function deliversVectorData(layer: MapDocumentLayer, warnings: MapDocumentWarning[]): boolean {
-    const source = layer.source;
+export function deliversVectorData(layer: MapDocumentLayer, warnings: MapDocumentWarning[], source: MapDocumentSource = layer.source): boolean {
     if (!DATA_SOURCE_TYPES.has(source.type) || UNSUPPORTED_SOURCE_TYPES[source.type]) return false;
     if (source.type === 'xyz') return source.format === 'mvt';
     if (source.type === 'geojson' || source.type === 'geoparquet' || source.type === 'flatgeobuf') return true;
@@ -146,26 +180,85 @@ function expandServers(href: string, servers?: string[]): string[] {
 }
 
 /**
- * Turns a document source into a MapLibre source, or returns nothing and explains why, which is the
- * normal outcome for a format no renderer reads directly.
+ * Why this renderer cannot draw a delivery, or nothing when it can: a format it has no reader for,
+ * or a protocol-backed format whose protocol the application never registered.
+ */
+function unreadableReason(source: MapDocumentSource): string | undefined {
+    const unsupported = UNSUPPORTED_SOURCE_TYPES[source.type];
+    if (unsupported) return unsupported;
+
+    const viaProtocol = PROTOCOL_SOURCE_TYPES[source.type];
+    if (viaProtocol && !getProtocol(viaProtocol.protocol)) return viaProtocol.message;
+
+    return undefined;
+}
+
+/** The alternates of a source, in the order a client should attempt them. */
+function orderAlternates(source: MapDocumentSource): MapDocumentSource[] {
+    return (source.alternates ?? [])
+        .map((alternate, index) => ({alternate, index}))
+        .sort((a, b) =>
+            (DELIVERY_PURPOSE_RANK[a.alternate.purpose ?? 'primary'] ?? 1) -
+            (DELIVERY_PURPOSE_RANK[b.alternate.purpose ?? 'primary'] ?? 1) ||
+            a.index - b.index)
+        .map(entry => entry.alternate);
+}
+
+/**
+ * Which delivery of a layer's data this renderer draws: the canonical source wherever it can read
+ * it, and otherwise the first of its `alternates` it can.
+ *
+ * The specification makes choice a pure function of the document and the client's capabilities —
+ * nothing is fetched to decide — and says a client takes the first delivery it renders *natively*.
+ * The canonical source therefore wins whenever it is readable, however cheap an alternate claims to
+ * be: a `faster` entry is a failover target here, not an optimisation, because this renderer has no
+ * way to measure the claim. Failover after a delivery errors at load time is a separate mechanism
+ * the specification allows a client to skip, and this one does: a chosen delivery that 404s is a
+ * source error like any other.
+ */
+export function chooseDelivery(layer: MapDocumentLayer, warnings: MapDocumentWarning[]): MapDocumentSource | undefined {
+    const primary = layer.source;
+    const reason = unreadableReason(primary);
+    if (!reason) return primary;
+
+    const alternates = orderAlternates(primary);
+    const chosen = alternates.find(alternate => !unreadableReason(alternate));
+    if (chosen) {
+        warnings.push({
+            layerId: layer.id,
+            message: `Drawn from the \`${chosen.type}\` delivery; \`${primary.type}\` is not readable by MapLibre GL JS.`
+        });
+        return chosen;
+    }
+
+    const tried = [primary, ...alternates].map(delivery => `\`${delivery.type}\``).join(', ');
+    warnings.push({
+        layerId: layer.id,
+        message: alternates.length ?
+            `Skipped: ${reason} No alternate delivery is readable either (tried ${tried}).` :
+            `Skipped: ${reason}`
+    });
+    return undefined;
+}
+
+/**
+ * Turns a chosen delivery into a MapLibre source, or returns nothing and explains why.
+ *
+ * The delivery's own fields drive this — `href`, `data_type`, `format`, the `xyz` tiling hints —
+ * because the specification keys style binding on the delivery a client renders rather than on the
+ * canonical source.
  */
 function buildSource(
     layer: MapDocumentLayer,
+    source: MapDocumentSource,
     vector: boolean,
     baseUrl: string | undefined,
     warnings: MapDocumentWarning[]
 ): SourceSpecification | undefined {
-    const source = layer.source;
     const href = source.href ?
         (source.type === 'xyz' ? resolveTemplate(source.href, baseUrl) : resolveReference(source.href, baseUrl)) :
         undefined;
     const attribution = layer.attribution;
-
-    const unsupported = UNSUPPORTED_SOURCE_TYPES[source.type];
-    if (unsupported) {
-        warnings.push({layerId: layer.id, message: `Skipped: ${unsupported}`});
-        return undefined;
-    }
 
     if (source.type === 'geojson') {
         return {type: 'geojson', data: (source.data ?? href) as never, attribution};
@@ -191,26 +284,12 @@ function buildSource(
     }
 
     if (source.type === 'pmtiles') {
-        if (!getProtocol('pmtiles://')) {
-            warnings.push({
-                layerId: layer.id,
-                message: 'Skipped: no `pmtiles` protocol is registered. Call `addProtocol(\'pmtiles\', new pmtiles.Protocol().tile)` before applying the document.'
-            });
-            return undefined;
-        }
         return vector ?
             {type: 'vector', url: `pmtiles://${href}`, attribution} :
             {type: 'raster', url: `pmtiles://${href}`, tileSize: 256, attribution};
     }
 
     if (source.type === 'cog') {
-        if (!getProtocol('cog://')) {
-            warnings.push({
-                layerId: layer.id,
-                message: 'Skipped: no `cog` protocol is registered. Register one (for example `@geomatico/maplibre-cog-protocol`) to render Cloud-Optimized GeoTIFFs.'
-            });
-            return undefined;
-        }
         warnings.push({
             layerId: layer.id,
             message: 'The source\'s render parameters (`rescale`, `colormap_name`, `bidx`, \u2026) are not passed to the `cog` protocol, so the layer is drawn with the protocol\'s own defaults.'
@@ -343,7 +422,10 @@ function buildBasemapStyle(doc: MapDocumentSpecification, resources: MapDocument
         return style;
     }
 
-    const source = buildSource(basemap, deliversVectorData(basemap, warnings), baseUrl, warnings);
+    const delivery = chooseDelivery(basemap, warnings);
+    if (!delivery) return blank;
+
+    const source = buildSource(basemap, delivery, deliversVectorData(basemap, warnings, delivery), baseUrl, warnings);
     if (!source) return blank;
 
     const sourceId = basemap.id;
@@ -398,8 +480,11 @@ export function mergeMapDocument(
             continue;
         }
 
-        const deliversData = deliversVectorData(layer, warnings);
-        const source = buildSource(layer, deliversData, baseUrl, warnings);
+        const delivery = chooseDelivery(layer, warnings);
+        if (!delivery) continue;
+
+        const deliversData = deliversVectorData(layer, warnings, delivery);
+        const source = buildSource(layer, delivery, deliversData, baseUrl, warnings);
         if (!source) continue;
 
         const sourceId = layer.id;
@@ -409,7 +494,7 @@ export function mergeMapDocument(
         if (!deliversData) {
             styleLayers = styleLayers.length ? styleLayers : [{id: 'raster', type: 'raster', source: sourceId}];
         } else if (!styleLayers.length) {
-            if (layer.source.type === 'geojson') {
+            if (delivery.type === 'geojson') {
                 styleLayers = defaultPortrayal(sourceId);
             } else {
                 warnings.push({layerId: layer.id, message: 'Skipped: a tiled data source with no style cannot be drawn, because the document does not name its source-layers.'});
@@ -418,8 +503,8 @@ export function mergeMapDocument(
             }
         }
 
-        const named = layer.source.type === 'pmtiles' || layer.source.type === 'tilejson' || (layer.source.type === 'xyz' && layer.source.format === 'mvt');
-        const restriction = layer.source.source_layers;
+        const named = delivery.type === 'pmtiles' || delivery.type === 'tilejson' || (delivery.type === 'xyz' && delivery.format === 'mvt');
+        const restriction = delivery.source_layers;
         const styleLayerIds: string[] = [];
 
         for (const original of styleLayers) {
