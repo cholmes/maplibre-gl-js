@@ -27,8 +27,25 @@ export type MapDocumentView = {
 export type MapDocumentExtent = {
     /** Maximum bounds in WGS 84, `[west, south, east, north]` or the 6-number form with elevations. */
     bbox?: number[];
+    /** `[min, max]`, the zooms the reader can reach, both inclusive. */
+    zoom_range?: [number, number];
+    /** @deprecated The 0.1.0 spelling of `zoom_range`, read as a legacy alias; publishers must not write it. */
     minzoom?: number;
+    /** @deprecated The 0.1.0 spelling of `zoom_range`, read as a legacy alias; publishers must not write it. */
     maxzoom?: number;
+};
+
+/**
+ * Which input gestures move the camera. Every field defaults to `true`, so a document says only what
+ * it takes away — scroll capture being the one an embedder needs taken away.
+ */
+export type MapDocumentInteraction = {
+    scroll_zoom?: boolean;
+    drag_pan?: boolean;
+    drag_rotate?: boolean;
+    touch_zoom?: boolean;
+    touch_rotate?: boolean;
+    keyboard?: boolean;
 };
 
 /** Which source types a map document may name. The set is closed per specification version. */
@@ -43,7 +60,8 @@ export type MapDocumentSourceType =
     | 'flatgeobuf'
     | 'wms'
     | 'wmts'
-    | 'maplibre-style';
+    | 'maplibre-style'
+    | 'local';
 
 /**
  * Where a layer's data or imagery comes from: a tagged union on `type` whose members carry the few
@@ -77,6 +95,8 @@ export type MapDocumentSource = {
     layer?: string;
     /** For `ogc-tiles` and `wmts`. */
     tile_matrix_set?: string;
+    /** For `local`: the file the reader has to supply, which is all a published document can say about it. */
+    name?: string;
     /**
      * Why this delivery exists. The containing source is `primary` by definition and need not say
      * so; the purposes that take less of the data, or a picture of it, are the ones a client is
@@ -178,6 +198,10 @@ export type MapDocumentLayer = MapLibreMapDocumentLayerExtension & {
     /** `id` of a group; a value matching no group leaves the layer ungrouped. */
     group?: string;
     popup?: MapDocumentPopup;
+    /** The same shape as `popup`, shown on hover; a client without hover ignores it. */
+    tooltip?: MapDocumentPopup;
+    /** Whether the client should indicate the feature under the cursor. Default `false`. */
+    highlight?: boolean;
     legend?: MapDocumentLegend;
 };
 
@@ -201,6 +225,8 @@ export type MapDocumentSpecification = MapLibreMapDocumentExtension & {
     keywords?: string[];
     view?: MapDocumentView;
     extent?: MapDocumentExtent;
+    /** Which input gestures move the camera; every field defaults to `true`. */
+    interaction?: MapDocumentInteraction;
     /** The projection as an authority code; zoom levels stay WebMercatorQuad whatever it is. */
     projection?: string;
     basemap?: MapDocumentLayer;
@@ -224,12 +250,35 @@ export type MapDocumentWarning = {
 };
 
 /**
+ * How a layer, or the document itself, came out. The vocabulary is closed, so that one broken map
+ * opened in two clients is described the same way.
+ */
+export type MapDocumentStatusTerm =
+    | 'loading'
+    | 'loaded'
+    | 'approximated'
+    | 'hidden'
+    | 'hidden-by-group'
+    | 'skipped'
+    | 'failed';
+
+/** A status with the reason the terms that carry one require, reported about the document as a whole. */
+export type MapDocumentStatus = {
+    status: MapDocumentStatusTerm;
+    reason?: string;
+};
+
+/**
  * What one document layer became in the built style, which is what a layer switcher, a legend and a
  * popup handler each need to address it.
  */
 export type MapDocumentLayerState = {
     id: string;
     title: string;
+    /** How the layer came out. A `skipped` layer has no style layers and is in this list to be reported. */
+    status: MapDocumentStatusTerm;
+    /** Why, for the statuses that carry a reason: `approximated`, `hidden-by-group`, `skipped`, `failed`. */
+    reason?: string;
     /** The style layer ids this layer expanded to, in render order, already namespaced. */
     styleLayerIds: string[];
     /** The style source id the layer's data was given. */
@@ -238,6 +287,10 @@ export type MapDocumentLayerState = {
     group?: string;
     attribution?: string;
     popup?: MapDocumentPopup;
+    /** Shown on hover; wiring it is the embedding application's job, as for `popup`. */
+    tooltip?: MapDocumentPopup;
+    /** Whether the layer asks for the feature under the cursor to be indicated, which the embedder wires. */
+    highlight?: boolean;
     legend?: MapDocumentLegend;
 };
 
@@ -249,8 +302,17 @@ export type BuiltMapDocument = {
      * from sources, and a map document's attribution belongs to no source.
      */
     attribution?: string;
-    /** One entry per document layer that rendered, bottom to top, the basemap excluded. */
+    /**
+     * One entry per document layer, bottom to top, the basemap excluded. A layer that was skipped is
+     * here too, carrying `status: 'skipped'` and no style layers: a reader asking why a layer is
+     * missing needs it named.
+     */
     layers: MapDocumentLayerState[];
+    /**
+     * Statuses about the document rather than about any one layer — an ignored `projection`, an
+     * unenforced `extent` — where `approximated` with a reason is the common case.
+     */
+    statuses: MapDocumentStatus[];
     /** Layers that were skipped and other things the client should tell the user about. */
     warnings: MapDocumentWarning[];
 };

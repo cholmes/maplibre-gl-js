@@ -14,6 +14,7 @@ import type {
     MapDocumentLayerState,
     MapDocumentSource,
     MapDocumentSpecification,
+    MapDocumentStatus,
     MapDocumentWarning
 } from './map_document.ts';
 
@@ -70,6 +71,15 @@ const UNSUPPORTED_SOURCE_TYPES: Record<string, string> = {
     wmts: 'WMTS is not a MapLibre source type; an `xyz` or `tilejson` delivery of the same imagery would render.',
     'ogc-tiles': 'OGC API \u2014 Tiles needs the tileset document read and its template substituted, which this renderer does not do.'
 };
+
+/**
+ * The authority codes this renderer draws without reprojecting anything. `102100` is Esri's code for
+ * Web Mercator and the specification requires it to be read as `EPSG:3857`; `900913` is OSGeo's.
+ */
+const RENDERABLE_CRS = new Set(['EPSG:3857', 'EPSG:900913', 'EPSG:102100', 'EPSG:4326']);
+
+/** The `cog` render parameters a client that renders COGs at all must honour, and this one cannot. */
+const COG_RENDER_PARAMETERS = ['bidx', 'rescale', 'nodata', 'resampling'] as const;
 
 /**
  * What a protocol-backed source type needs registered, with what a reader should be told when it is
@@ -140,11 +150,34 @@ function documentBase(doc: MapDocumentSpecification, options: MapDocumentOptions
 }
 
 /**
- * The index at which overlays in the `below-labels` slot are inserted: the first `symbol` layer that
- * draws text, since a basemap's first `symbol` layer is often a road shield or a one-way arrow
- * sitting far below the labels.
+ * An authority code in its `AUTHORITY:CODE` form, so that a bare `102100` out of ArcGIS Web Map JSON
+ * reads as the EPSG code it is.
+ */
+export function normalizeCrs(crs: string): string {
+    const code = crs.trim();
+    return /^\d+$/.test(code) ? `EPSG:${code}` : code.toUpperCase();
+}
+
+/** Whether this renderer can draw content in a CRS without reprojecting it. An unstated CRS is taken as fine. */
+export function isRenderableCrs(crs: unknown): boolean {
+    return typeof crs !== 'string' || RENDERABLE_CRS.has(normalizeCrs(crs));
+}
+
+/** The id a basemap style may carry on an empty `symbol` layer to say where its labels begin. */
+export const LABEL_BOUNDARY_ID = 'cng:label-boundary';
+
+/**
+ * The index at which overlays in the `below-labels` slot are inserted: the declared boundary where a
+ * basemap publishes one, else the first `symbol` layer that draws text, since a basemap's first
+ * `symbol` layer is often a road shield or a one-way arrow sitting far below the labels.
+ *
+ * The declared boundary is located by its id and never by position, which is why a style's layer
+ * count is never significant here.
  */
 export function labelBoundaryIndex(layers: LayerSpecification[]): number {
+    const declared = layers.findIndex(layer => layer.id === LABEL_BOUNDARY_ID);
+    if (declared >= 0) return declared;
+
     const labelled = layers.findIndex(layer => layer.type === 'symbol' && !!layer.layout?.['text-field']);
     if (labelled >= 0) return labelled;
 
@@ -180,12 +213,23 @@ function expandServers(href: string, servers?: string[]): string[] {
 }
 
 /**
- * Why this renderer cannot draw a delivery, or nothing when it can: a format it has no reader for,
- * or a protocol-backed format whose protocol the application never registered.
+ * Why this renderer cannot draw a delivery, or nothing when it can: data the document does not carry,
+ * a format it has no reader for, a grid it cannot reproject, or a protocol-backed format whose
+ * protocol the application never registered.
  */
 function unreadableReason(source: MapDocumentSource): string | undefined {
+    if (source.type === 'local') {
+        return `the data is the local file \`${source.name ?? 'unnamed'}\`, which the document does not carry.`;
+    }
+
     const unsupported = UNSUPPORTED_SOURCE_TYPES[source.type];
     if (unsupported) return unsupported;
+
+    // A COG's CRS is internal to the file, so a document stating it is doing a reader a favour: it is
+    // the one chance to skip a UTM COG before fetching a header, rather than drawing it in the wrong place.
+    if (source.type === 'cog' && !isRenderableCrs(source.crs)) {
+        return `the COG's \`crs\` is \`${source.crs}\`, which this renderer cannot reproject.`;
+    }
 
     const viaProtocol = PROTOCOL_SOURCE_TYPES[source.type];
     if (viaProtocol && !getProtocol(viaProtocol.protocol)) return viaProtocol.message;
@@ -224,9 +268,10 @@ export function chooseDelivery(layer: MapDocumentLayer, warnings: MapDocumentWar
     const alternates = orderAlternates(primary);
     const chosen = alternates.find(alternate => !unreadableReason(alternate));
     if (chosen) {
+        const purpose = chosen.purpose ? ` (purpose \`${chosen.purpose}\`)` : '';
         warnings.push({
             layerId: layer.id,
-            message: `Drawn from the \`${chosen.type}\` delivery; \`${primary.type}\` is not readable by MapLibre GL JS.`
+            message: `Drawn from the \`${chosen.type}\` delivery${purpose}; \`${primary.type}\` is not readable by MapLibre GL JS.`
         });
         return chosen;
     }
@@ -290,13 +335,22 @@ function buildSource(
     }
 
     if (source.type === 'cog') {
-        warnings.push({
-            layerId: layer.id,
-            message: 'The source\'s render parameters (`rescale`, `colormap_name`, `bidx`, \u2026) are not passed to the `cog` protocol, so the layer is drawn with the protocol\'s own defaults.'
-        });
+        // Only the four required ones are named: a reader told `rescale` was dropped knows the picture
+        // is wrong, and one told a parameter the document never wrote was dropped learns nothing.
+        const dropped = COG_RENDER_PARAMETERS.filter(parameter => source[parameter] !== undefined);
+        if (dropped.length) {
+            warnings.push({
+                layerId: layer.id,
+                message: `The source's render parameters (${dropped.map(parameter => `\`${parameter}\``).join(', ')}) are not passed to the \`cog\` protocol, so the layer is drawn with the protocol's own defaults.`
+            });
+        }
         return {type: 'raster', url: `cog://${href}`, tileSize: 256, attribution};
     }
 
+    warnings.push({
+        layerId: layer.id,
+        message: `Skipped: \`${source.type}\` is not a source type this renderer knows.`
+    });
     return undefined;
 }
 
@@ -349,60 +403,145 @@ function namespaceImageNames(styleLayer: LayerSpecification, spriteId: string): 
     }
 }
 
-/**
- * The style layers of a stylesheet that draw a given source, with the inline layers of a `style`
- * object patching those of the stylesheet it also names.
- */
-function bindStyleLayers(layer: MapDocumentLayer, resources: MapDocumentResources): LayerSpecification[] {
-    const referenced = (layer.style?.href ? resources.layerStyles?.[layer.id]?.layers : undefined) ?? [];
-    const inline = layer.style?.layers ?? [];
-
-    const patched = referenced.map(styleLayer => inline.find(candidate => candidate.id === styleLayer.id) ?? styleLayer);
-    const patchedIds = new Set(patched.map(styleLayer => styleLayer.id));
-    return [...patched, ...inline.filter(styleLayer => !patchedIds.has(styleLayer.id))];
+/** Whether a value is a JSON object, which is what a merge patch merges into rather than replaces. */
+function isJSONObject(value: unknown): value is Record<string, unknown> {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
- * How a data source with no style is drawn. Only a single set of features can be portrayed without
- * being read first: a vector tile source's layer names are not in the document, so a tiled layer
- * with no style is reported rather than guessed at.
+ * An RFC 7396 JSON Merge Patch: objects merge member by member, a `null` member deletes the member it
+ * names, and anything else — a scalar, an array, an expression — replaces what it meets.
  */
-function defaultPortrayal(sourceId: string): LayerSpecification[] {
+export function mergePatch<T>(target: T, patch: unknown): T {
+    if (!isJSONObject(patch)) return patch as T;
+
+    const merged: Record<string, unknown> = isJSONObject(target) ? {...target} : {};
+    for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete merged[key];
+        else merged[key] = mergePatch(merged[key], value);
+    }
+    return merged as T;
+}
+
+/**
+ * The style layers of a stylesheet that draw a given source, with the inline layers of a `style`
+ * object patching those of the stylesheet it also names.
+ *
+ * The patch is per layer id and is a merge patch, not a replacement: "change one colour and keep the
+ * publisher's stylesheet" is the case the form exists for. An inline layer naming an id the
+ * stylesheet does not contain is ignored — an override is a statement about something that exists —
+ * while a `style` with no `href` is not an override at all and contributes all of its layers.
+ */
+function bindStyleLayers(layer: MapDocumentLayer, resources: MapDocumentResources): LayerSpecification[] {
+    const inline = layer.style?.layers ?? [];
+    if (!layer.style?.href) return inline;
+
+    const referenced = resources.layerStyles?.[layer.id]?.layers ?? [];
+    return referenced.map(styleLayer => {
+        const override = inline.find(candidate => candidate.id === styleLayer.id);
+        return override ? mergePatch(styleLayer, override) : styleLayer;
+    });
+}
+
+/**
+ * How a data source with no style is drawn: the specification's normative default portrayal,
+ * transcribed from `examples/default-portrayal.style.json`, so that two clients drawing the same
+ * style-less layer draw the same thing. The colours and the geometry-type filters are the
+ * specification's and are not this renderer's to taste.
+ *
+ * A vector tile source's layer names are not in the document, so a tiled layer is portrayed only
+ * where its delivery names them in `source_layers` and is reported rather than guessed at otherwise.
+ */
+function defaultPortrayal(sourceId: string, sourceLayer?: string): LayerSpecification[] {
+    const prefix = sourceLayer ? `${sourceLayer}:` : '';
+    const common = sourceLayer ? {source: sourceId, 'source-layer': sourceLayer} : {source: sourceId};
+
     return [
         {
-            id: 'fill',
+            ...common,
+            id: `${prefix}default-fill`,
             type: 'fill',
-            source: sourceId,
-            filter: ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false],
-            paint: {'fill-color': '#4264fb', 'fill-opacity': 0.35}
+            filter: ['==', ['geometry-type'], 'Polygon'],
+            paint: {'fill-color': '#4a6f8a', 'fill-opacity': 0.35}
         },
         {
-            id: 'line',
+            ...common,
+            id: `${prefix}default-fill-outline`,
             type: 'line',
-            source: sourceId,
-            filter: ['match', ['geometry-type'], ['LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'], true, false],
-            paint: {'line-color': '#4264fb', 'line-width': 1.5}
+            filter: ['==', ['geometry-type'], 'Polygon'],
+            layout: {'line-join': 'round'},
+            paint: {'line-color': '#2c4557', 'line-width': 1}
         },
         {
-            id: 'circle',
+            ...common,
+            id: `${prefix}default-line`,
+            type: 'line',
+            filter: ['==', ['geometry-type'], 'LineString'],
+            layout: {'line-cap': 'round', 'line-join': 'round'},
+            paint: {'line-color': '#2c4557', 'line-width': 1.5}
+        },
+        {
+            ...common,
+            id: `${prefix}default-circle`,
             type: 'circle',
-            source: sourceId,
-            filter: ['match', ['geometry-type'], ['Point', 'MultiPoint'], true, false],
-            paint: {'circle-color': '#4264fb', 'circle-radius': 4, 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 1}
+            filter: ['==', ['geometry-type'], 'Point'],
+            paint: {'circle-color': '#4a6f8a', 'circle-radius': 4, 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 1}
         }
     ];
 }
 
-/** Which members of an exclusive group stay visible: at most one, the last in render order. */
-function resolveGroupVisibility(doc: MapDocumentSpecification): Set<string> {
-    const hidden = new Set<string>();
+/**
+ * Which members of an exclusive group lose the slot, each mapped to the member that took it: at most
+ * one member stays visible, the last in render order. A reader asking why a layer went away is asking
+ * which other layer it went away for.
+ */
+function resolveGroupVisibility(doc: MapDocumentSpecification): Map<string, string> {
+    const hidden = new Map<string, string>();
     const exclusive = (doc.groups ?? []).filter(group => group.visibility_mode === 'exclusive');
 
     for (const group of exclusive) {
         const members = (doc.layers ?? []).filter(layer => layer.group === group.id && (layer.visible ?? true));
-        for (const member of members.slice(0, -1)) hidden.add(member.id);
+        const winner = members[members.length - 1];
+        for (const member of members.slice(0, -1)) hidden.set(member.id, winner.id);
     }
     return hidden;
+}
+
+/**
+ * How a layer that was drawn came out, from what happened while it was built: a warning against the
+ * layer means it was drawn, but not as authored.
+ *
+ * `hidden` and `hidden-by-group` stay separate because readers ask different questions about them —
+ * "I turned that off" against "why did that one go away" — and the group case names the member that
+ * took the slot.
+ */
+function layerStatus(
+    layer: MapDocumentLayer,
+    visible: boolean,
+    hiddenBy: string | undefined,
+    layerWarnings: MapDocumentWarning[]
+): Pick<MapDocumentLayerState, 'status' | 'reason'> {
+    if (hiddenBy) return {status: 'hidden-by-group', reason: `\`${hiddenBy}\` is the visible member of group \`${layer.group}\`.`};
+    if (!visible) return {status: 'hidden'};
+
+    const reasons = layerWarnings.filter(warning => warning.layerId === layer.id).map(warning => warning.message);
+    return reasons.length ? {status: 'approximated', reason: reasons.join(' ')} : {status: 'loaded'};
+}
+
+/** The state of a layer that was not drawn at all, carrying the reason it was not as the specification asks. */
+function skippedState(layer: MapDocumentLayer, layerWarnings: MapDocumentWarning[]): MapDocumentLayerState {
+    const reasons = layerWarnings.filter(warning => warning.layerId === layer.id).map(warning => warning.message);
+    return {
+        id: layer.id,
+        title: layer.title ?? layer.id,
+        status: 'skipped',
+        reason: reasons.join(' ') || undefined,
+        styleLayerIds: [],
+        visible: false,
+        group: layer.group,
+        attribution: layer.attribution,
+        legend: layer.legend
+    };
 }
 
 /** The style a basemap layer becomes, which for a `maplibre-style` source is the document itself. */
@@ -473,19 +612,32 @@ export function mergeMapDocument(
         const slot = layer.slot === 'above-labels' ? above : below;
         const visible = (layer.visible ?? true) && !hiddenByGroup.has(layer.id);
         const stylesheet = layer.style?.href ? resources.layerStyles?.[layer.id] : undefined;
+        const firstWarning = warnings.length;
+
+        /** The status of a layer that was drawn, read off what happened while it was being built. */
+        const drawn = (): Pick<MapDocumentLayerState, 'status' | 'reason'> =>
+            layerStatus(layer, visible, hiddenByGroup.get(layer.id), warnings.slice(firstWarning));
 
         if (layer.source.type === 'maplibre-style') {
             const state = embedStyleAsLayer(layer, resources, slot, style, visible, warnings);
-            if (state) states.push(state);
+            states.push(state ?
+                {...state, ...drawn()} :
+                skippedState(layer, warnings.slice(firstWarning)));
             continue;
         }
 
         const delivery = chooseDelivery(layer, warnings);
-        if (!delivery) continue;
+        if (!delivery) {
+            states.push(skippedState(layer, warnings.slice(firstWarning)));
+            continue;
+        }
 
         const deliversData = deliversVectorData(layer, warnings, delivery);
         const source = buildSource(layer, delivery, deliversData, baseUrl, warnings);
-        if (!source) continue;
+        if (!source) {
+            states.push(skippedState(layer, warnings.slice(firstWarning)));
+            continue;
+        }
 
         const sourceId = layer.id;
         style.sources[sourceId] = source;
@@ -496,9 +648,12 @@ export function mergeMapDocument(
         } else if (!styleLayers.length) {
             if (delivery.type === 'geojson') {
                 styleLayers = defaultPortrayal(sourceId);
+            } else if (delivery.source_layers?.length) {
+                styleLayers = delivery.source_layers.flatMap(sourceLayer => defaultPortrayal(sourceId, sourceLayer));
             } else {
                 warnings.push({layerId: layer.id, message: 'Skipped: a tiled data source with no style cannot be drawn, because the document does not name its source-layers.'});
                 delete style.sources[sourceId];
+                states.push(skippedState(layer, warnings.slice(firstWarning)));
                 continue;
             }
         }
@@ -529,12 +684,15 @@ export function mergeMapDocument(
         states.push({
             id: layer.id,
             title: layer.title ?? layer.id,
+            ...drawn(),
             styleLayerIds,
             sourceId,
             visible,
             group: layer.group,
             attribution: layer.attribution,
             popup: deliversData ? layer.popup : undefined,
+            tooltip: deliversData ? layer.tooltip : undefined,
+            highlight: deliversData ? layer.highlight : undefined,
             legend: layer.legend
         });
     }
@@ -546,7 +704,17 @@ export function mergeMapDocument(
 
     applyMapLibreExtension(style, doc);
 
-    return {style, attribution: doc.attribution, layers: states, warnings};
+    return {style, attribution: doc.attribution, layers: states, statuses: documentStatuses(warnings), warnings};
+}
+
+/**
+ * The statuses that belong to the document rather than to any one layer, from the warnings that name
+ * no layer: the document was drawn, but something it asked for was not honoured.
+ */
+function documentStatuses(warnings: MapDocumentWarning[]): MapDocumentStatus[] {
+    return warnings
+        .filter(warning => warning.layerId === undefined)
+        .map(warning => ({status: 'approximated', reason: warning.message}));
 }
 
 /** A style's `sprite`, as the array form, with each entry's id namespaced to a document layer. */
@@ -567,7 +735,7 @@ function embedStyleAsLayer(
     style: StyleSpecification,
     visible: boolean,
     warnings: MapDocumentWarning[]
-): MapDocumentLayerState | undefined {
+): Omit<MapDocumentLayerState, 'status' | 'reason'> | undefined {
     const embedded = resources.layerSourceStyles?.[layer.id];
     if (!embedded) {
         warnings.push({layerId: layer.id, message: 'Skipped: the `maplibre-style` source was not resolved.'});
@@ -580,6 +748,9 @@ function embedStyleAsLayer(
 
     const styleLayerIds: string[] = [];
     for (const original of embedded.layers) {
+        // A background covers everything below it, which for an overlay means the basemap.
+        if (original.type === 'background') continue;
+
         const styleLayer = structuredClone<LayerSpecification>(original);
         styleLayer.id = `${layer.id}:${original.id}`;
         const source = (original as {source?: string}).source;

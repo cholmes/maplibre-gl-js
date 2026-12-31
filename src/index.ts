@@ -51,7 +51,7 @@ import {GPUInitializationError} from './util/gpu_initialization_error.ts';
 import {EXTENT} from './data/extent.ts';
 import {applyMapDocument, type ApplyMapDocumentOptions, type MapDocumentResult} from './map_document/apply_map_document.ts';
 import {buildMapDocumentStyle, mergeMapDocument, type MapDocumentOptions, type MapDocumentResources} from './map_document/build_style.ts';
-import {isMapDocument, MAP_DOCUMENT_VERSION, type BuiltMapDocument, type MapDocumentExtent, type MapDocumentGroup, type MapDocumentLayer, type MapDocumentLayerState, type MapDocumentLegend, type MapDocumentLink, type MapDocumentPopup, type MapDocumentProvenance, type MapDocumentSource, type MapDocumentSpecification, type MapDocumentStyle, type MapDocumentView, type MapDocumentWarning} from './map_document/map_document.ts';
+import {isMapDocument, MAP_DOCUMENT_VERSION, type BuiltMapDocument, type MapDocumentExtent, type MapDocumentGroup, type MapDocumentInteraction, type MapDocumentLayer, type MapDocumentLayerState, type MapDocumentLegend, type MapDocumentLink, type MapDocumentPopup, type MapDocumentProvenance, type MapDocumentSource, type MapDocumentSpecification, type MapDocumentStatus, type MapDocumentStatusTerm, type MapDocumentStyle, type MapDocumentView, type MapDocumentWarning} from './map_document/map_document.ts';
 import {MAPLIBRE_EXTENSION_SCHEMA, type MapLibreMapDocumentExtension, type MapLibreMapDocumentLayerExtension, type MapLibreTerrainExtension} from './map_document/maplibre_extension.ts';
 
 import type {Dispatcher} from './util/dispatcher.ts';
@@ -474,6 +474,7 @@ export {
     type BuiltMapDocument,
     type MapDocumentExtent,
     type MapDocumentGroup,
+    type MapDocumentInteraction,
     type MapDocumentLayer,
     type MapDocumentLayerState,
     type MapDocumentLegend,
@@ -485,6 +486,8 @@ export {
     type MapDocumentResult,
     type MapDocumentSource,
     type MapDocumentSpecification,
+    type MapDocumentStatus,
+    type MapDocumentStatusTerm,
     type MapDocumentStyle,
     type MapDocumentView,
     type MapDocumentWarning,

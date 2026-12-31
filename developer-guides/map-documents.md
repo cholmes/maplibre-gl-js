@@ -32,13 +32,14 @@ cost here is one module and no change to the renderer.
   `StyleSpecification`, and `buildMapDocumentStyle(doc)`, which fetches what the document points at
   and then calls it.
 - `apply_map_document.ts` — `applyMapDocument(map, documentOrUrl)`, which calls `setStyle` with the
-  result and applies the camera and the navigation limits.
+  result and applies the camera, the navigation limits and the gesture settings.
 
 The split matters. The merge is where the specification's rendering algorithm lives — namespaced
-layer ids, source substitution, glyph precedence, sprite namespacing, opacity multiplication, zoom
-bounds, exclusive groups, the label boundary — and keeping it a pure function of JSON means it is
-tested without a map or a network, and that a renderer which resolves documents its own way can
-share it. `maplibre-gl-native` could port the same two hundred lines.
+layer ids, source substitution, style merge patches, glyph precedence, sprite namespacing, opacity
+multiplication, zoom bounds, exclusive groups, the label boundary, the per-layer statuses — and
+keeping it a pure function of JSON means it is tested without a map or a network, and that a renderer
+which resolves documents its own way can share it. `maplibre-gl-native` could port the same two
+hundred lines.
 
 The return value is not a map. It is the built style plus one state per document layer:
 
@@ -46,18 +47,39 @@ The return value is not a map. It is the built style plus one state per document
 type MapDocumentLayerState = {
     id: string;
     title: string;
-    styleLayerIds: string[];   // what this document layer expanded to, in render order
+    status: MapDocumentStatusTerm; // loaded | approximated | hidden | hidden-by-group | skipped | …
+    reason?: string;               // why, for the statuses that carry a reason
+    styleLayerIds: string[];       // what this document layer expanded to, in render order
     sourceId?: string;
     visible: boolean;
     group?: string;
     attribution?: string;
     popup?: MapDocumentPopup;
+    tooltip?: MapDocumentPopup;
+    highlight?: boolean;
     legend?: MapDocumentLegend;
 };
 ```
 
 That is what a layer switcher, a legend and a popup handler each need, and building any of them is
-left to the application. `test/debug/map-document.html` builds all three in about a hundred lines,
+left to the application.
+
+`popup`, `tooltip` and `highlight` are surfaced, not wired: the library says what the document asked
+for and the embedder decides what a click, a hover and a hovered feature look like. MapLibre can do
+all three — `highlight` through `feature-state` and the `sourceId` in the state — so a layer asking
+for one is not reported as approximated.
+
+### Statuses
+
+Every document layer comes back in `layers`, the ones that were not drawn included, each with a
+`status` from the specification's closed vocabulary and the `reason` the reporting terms require:
+`skipped` for a format, a CRS or a tiled source this renderer cannot draw, `approximated` for a layer
+drawn but not as authored (an alternate delivery, a dropped COG parameter, a guessed `data_type`),
+`hidden` for `visible: false` and `hidden-by-group` for a member an exclusive group took the slot
+from, which names the member that took it. Conditions that belong to no layer — an ignored
+`projection`, a gesture setting that could not be honoured — come back in `statuses`, the map-level
+list. The `warnings` array is unchanged and still carries every message; the statuses are derived
+alongside it, so neither reader has to be rewritten. `test/debug/map-document.html` builds all three in about a hundred lines,
 which is the argument that the shape is the right one: the library does the part that has one
 correct answer, and leaves the part that does not.
 
@@ -79,10 +101,36 @@ while the layer's style applies unchanged — the deliveries are the same data. 
 implemented, not *failover*: a chosen delivery that 404s is a source error like any other, which the
 specification permits.
 
+A `local` source — a file on the authoring machine, legal only in a working document — is skipped with
+the file's `name` as the reason, and a `cog` whose `crs` is one this renderer cannot reproject is
+skipped with the code named, rather than drawn in the wrong place.
+
 Skipping is the specification's rule, not a shortcut — a client that cannot read a format tells the
 user and renders the rest. Nothing in `applyMapDocument` throws except a document that is not one.
 Warnings come back in the result rather than through `map.fire`, because they are facts about the
 document, not errors of the map.
+
+### Styles and the camera
+
+A `style` with both an `href` and inline `layers` is a **patch**, not a replacement: each inline layer
+is an RFC 7396 merge patch of the referenced layer with the same `id`, so changing one colour keeps
+the publisher's stylesheet and keeps tracking its updates, and a `null` member deletes the member it
+names. An inline layer whose `id` the referenced style does not contain is ignored — an override is a
+statement about something that exists. A `style` with no `href` is not an override at all, and all of
+its layers are drawn.
+
+A data source with no style gets the specification's normative default portrayal, transcribed from
+`examples/default-portrayal.style.json` so that two clients draw a style-less layer the same way: a
+fill, a polygon outline, a line and a circle, keyed on geometry type, in the specification's own
+grey-blue. A tiled source gets it once per source-layer its delivery names in `source_layers`, and is
+skipped only where the document names none.
+
+The camera comes from `view`, then `extent` — `zoom_range`, with the 0.1.0 `minzoom`/`maxzoom` pair
+read as a legacy alias — then `interaction`, whose six booleans map onto the map's gesture handlers.
+Every one defaults to `true`, so only what a document takes away is applied and a map constructed with
+a handler already off keeps it off. MapLibre pinches and twists with one handler, so
+`touch_zoom: false` takes the twist with it and says so at map level. `applyInteraction: false` opts
+out, as `applyView` and `applyExtent` do.
 
 ### The `maplibre:` extension
 
@@ -105,12 +153,12 @@ end up adopting is a candidate to graduate into the core with the names intact.
 - **Vector tiles with no style are skipped.** The specification says a client binds style layers by
   testing `source-layer` against the data. A style is built before any tile is fetched, so this
   implementation restricts by the source's `source_layers` where the document gives them and
-  otherwise binds everything. A tiled layer with no style at all cannot be portrayed, because the
-  document never names the layers inside the archive.
+  otherwise binds everything. A tiled layer with no style and no `source_layers` cannot be portrayed,
+  because the document never names the layers inside the archive.
 - **COG render parameters are ignored.** A `cog` source carries STAC render-extension parameters —
   `rescale`, `colormap_name`, `bidx`. The `cog://` protocols in the wild take their own options and
-  none of them takes these, so a COG renders with the protocol's defaults and the layer gets a
-  warning. Honouring them would mean a protocol contract the specification deliberately does not
+  none of them takes these, so a COG renders with the protocol's defaults and the layer is reported
+  `approximated` with the parameters it actually carries named. Honouring them would mean a protocol contract the specification deliberately does not
   define.
 - **Map-level `attribution` is returned, not rendered.** `AttributionControl` collects attribution
   from sources. A map's own attribution belongs to no source, so it comes back in the result for the

@@ -1,11 +1,12 @@
 import {getJSON} from '../util/ajax.ts';
-import {buildMapDocumentStyle} from './build_style.ts';
+import {buildMapDocumentStyle, normalizeCrs} from './build_style.ts';
 import {isMapDocument} from './map_document.ts';
 
 import type {Map as MapLibreMap} from '../ui/map.ts';
 import type {
     BuiltMapDocument,
     MapDocumentSpecification,
+    MapDocumentStatus,
     MapDocumentWarning
 } from './map_document.ts';
 
@@ -20,6 +21,8 @@ export type ApplyMapDocumentOptions = {
     applyView?: boolean;
     /** Whether to apply the document's `extent` as navigation limits. */
     applyExtent?: boolean;
+    /** Whether to apply the document's `interaction` as gesture settings. */
+    applyInteraction?: boolean;
 };
 
 /** What a map document turned into, and what the client needs to build its UI around it. */
@@ -27,6 +30,9 @@ export type MapDocumentResult = BuiltMapDocument & {
     /** The document as it was applied, which a client that was handed a URL does not otherwise hold. */
     document: MapDocumentSpecification;
 };
+
+/** The authority codes that all mean Web Mercator, which is the projection this renderer draws in. */
+const WEB_MERCATOR_CODES = new Set(['EPSG:3857', 'EPSG:900913', 'EPSG:102100']);
 
 /** The world, which is where a map with neither a view nor any stated extent opens. */
 const WORLD: Bounds = [-180, -85.051129, 180, 85.051129];
@@ -83,24 +89,62 @@ function applyView(map: MapLibreMap, doc: MapDocumentSpecification): void {
 }
 
 /**
- * Applies the document's `extent` as navigation limits. Both of its zoom bounds are inclusive, which
- * is what the map's own `minZoom` and `maxZoom` mean, so they transfer unchanged.
+ * Applies the document's `extent` as navigation limits. Both of `zoom_range`'s bounds are inclusive,
+ * which is what the map's own `minZoom` and `maxZoom` mean, so they transfer unchanged.
+ *
+ * `minzoom`/`maxzoom` are the 0.1.0 spelling of the same pair, read as a legacy alias: publishers must
+ * not write them, and a document carrying both means `zoom_range`.
  */
 function applyExtent(map: MapLibreMap, doc: MapDocumentSpecification): void {
     const extent = doc.extent;
     if (!extent) return;
 
     if (extent.bbox) map.setMaxBounds(bboxToBounds(extent.bbox));
-    if (extent.minzoom !== undefined) map.setMinZoom(extent.minzoom);
-    if (extent.maxzoom !== undefined) map.setMaxZoom(extent.maxzoom);
+
+    const [min, max] = extent.zoom_range ?? [extent.minzoom, extent.maxzoom];
+    if (min !== undefined) map.setMinZoom(min);
+    if (max !== undefined) map.setMaxZoom(max);
+}
+
+/**
+ * Applies the document's `interaction` as gesture settings. Every field defaults to `true`, so only
+ * what a document takes away is applied — a map constructed with a handler already off keeps it off.
+ *
+ * MapLibre has one handler for pinch zoom and two-finger twist, so `touch_zoom: false` takes the
+ * rotation with it; that is the one combination this renderer reports rather than honours.
+ */
+function applyInteraction(map: MapLibreMap, doc: MapDocumentSpecification, statuses: MapDocumentStatus[]): void {
+    const interaction = doc.interaction;
+    if (!interaction) return;
+
+    if (interaction.scroll_zoom === false) map.scrollZoom.disable();
+    if (interaction.drag_pan === false) map.dragPan.disable();
+    if (interaction.drag_rotate === false) map.dragRotate.disable();
+    if (interaction.keyboard === false) map.keyboard.disable();
+
+    if (interaction.touch_zoom === false) {
+        map.touchZoomRotate.disable();
+        if (interaction.touch_rotate !== false) {
+            statuses.push({status: 'approximated', reason: '`touch_rotate` is off as well: MapLibre pinches and twists with one handler, which `touch_zoom: false` disables whole.'});
+        }
+    } else if (interaction.touch_rotate === false) {
+        map.touchZoomRotate.disableRotation();
+    }
 }
 
 /** A projection other than Web Mercator, which this renderer presents on the sphere it knows. */
-function checkProjection(doc: MapDocumentSpecification, warnings: MapDocumentWarning[]): void {
+function checkProjection(doc: MapDocumentSpecification, warnings: MapDocumentWarning[], statuses: MapDocumentStatus[]): void {
     const projection = doc.projection;
-    if (!projection || projection === 'EPSG:3857' || projection === 'EPSG:900913') return;
+    if (!projection) return;
 
-    warnings.push({message: `\`projection\` is \`${projection}\`; this renderer draws the document in Web Mercator. Use \`maplibre:projection\` to ask for a globe.`});
+    // `102100` is Esri's code for Web Mercator, which the specification requires to be read as
+    // EPSG:3857, and `900913` is OSGeo's. A document spelling Web Mercator any of these ways is drawn
+    // as authored, so there is nothing to report.
+    if (WEB_MERCATOR_CODES.has(normalizeCrs(projection))) return;
+
+    const message = `\`projection\` is \`${projection}\`; this renderer draws the document in Web Mercator. Use \`maplibre:projection\` to ask for a globe.`;
+    warnings.push({message});
+    statuses.push({status: 'approximated', reason: message});
 }
 
 /**
@@ -144,11 +188,12 @@ export async function applyMapDocument(
     }
 
     const built = await buildMapDocumentStyle(doc, {baseUrl});
-    checkProjection(doc, built.warnings);
+    checkProjection(doc, built.warnings, built.statuses);
 
     map.setStyle(built.style);
     if (options.applyView !== false) applyView(map, doc);
     if (options.applyExtent !== false) applyExtent(map, doc);
+    if (options.applyInteraction !== false) applyInteraction(map, doc, built.statuses);
 
     return {...built, document: doc};
 }

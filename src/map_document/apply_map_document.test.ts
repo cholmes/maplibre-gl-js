@@ -42,12 +42,65 @@ describe('applyMapDocument', () => {
     });
 
     test('applies the extent as navigation limits, both zoom bounds inclusive', async () => {
-        await applyMapDocument(map, createDocument({extent: {bbox: [9, 47.7, 10.5, 48.7], minzoom: 7, maxzoom: 16}}));
+        await applyMapDocument(map, createDocument({extent: {bbox: [9, 47.7, 10.5, 48.7], zoom_range: [7, 16]}}));
 
         expect(map.getMinZoom()).toBe(7);
         expect(map.getMaxZoom()).toBe(16);
         expect(map.getMaxBounds().getWest()).toBeCloseTo(9);
         expect(map.getMaxBounds().getNorth()).toBeCloseTo(48.7);
+    });
+
+    test('reads the 0.1.0 minzoom and maxzoom as a legacy alias of zoom_range', async () => {
+        await applyMapDocument(map, createDocument({extent: {minzoom: 5, maxzoom: 12}}));
+
+        expect(map.getMinZoom()).toBe(5);
+        expect(map.getMaxZoom()).toBe(12);
+    });
+
+    test('takes zoom_range over the spelling it replaces when a document carries both', async () => {
+        await applyMapDocument(map, createDocument({extent: {zoom_range: [7, 16], minzoom: 5, maxzoom: 12}}));
+
+        expect(map.getMinZoom()).toBe(7);
+        expect(map.getMaxZoom()).toBe(16);
+    });
+
+    test('turns off the gestures the document turns off and leaves the rest alone', async () => {
+        map = createMap({interactive: true});
+
+        await applyMapDocument(map, createDocument({interaction: {scroll_zoom: false, drag_rotate: false, keyboard: false}}));
+
+        expect(map.scrollZoom.isEnabled()).toBe(false);
+        expect(map.dragRotate.isEnabled()).toBe(false);
+        expect(map.keyboard.isEnabled()).toBe(false);
+        expect(map.dragPan.isEnabled()).toBe(true);
+        expect(map.touchZoomRotate.isEnabled()).toBe(true);
+    });
+
+    test('leaves every gesture on for a document that says nothing about them', async () => {
+        map = createMap({interactive: true});
+
+        await applyMapDocument(map, createDocument({interaction: {}}));
+
+        expect(map.scrollZoom.isEnabled()).toBe(true);
+        expect(map.dragPan.isEnabled()).toBe(true);
+        expect(map.keyboard.isEnabled()).toBe(true);
+    });
+
+    test('reports that one touch handler cannot drop the pinch and keep the twist', async () => {
+        map = createMap({interactive: true});
+
+        const {statuses} = await applyMapDocument(map, createDocument({interaction: {touch_zoom: false}}));
+
+        expect(map.touchZoomRotate.isEnabled()).toBe(false);
+        expect(statuses).toEqual([{status: 'approximated', reason: expect.stringContaining('`touch_rotate` is off as well')}]);
+    });
+
+    test('leaves the gestures alone when asked to', async () => {
+        map = createMap({interactive: true});
+
+        await applyMapDocument(map, createDocument({interaction: {scroll_zoom: false}}), {applyInteraction: false});
+
+        expect(map.scrollZoom.isEnabled()).toBe(true);
     });
 
     test('leaves the camera alone when asked to', async () => {
@@ -63,14 +116,33 @@ describe('applyMapDocument', () => {
         await map.once('style.load');
 
         expect(layers).toHaveLength(1);
-        expect(map.getLayer('coffee:circle')).toBeTruthy();
+        expect(map.getLayer('coffee:default-circle')).toBeTruthy();
         expect(map.getSource('coffee')).toBeTruthy();
     });
 
     test('reports a projection it cannot draw instead of refusing the document', async () => {
-        const {warnings} = await applyMapDocument(map, createDocument({projection: 'EPSG:4326'}));
+        const {warnings, statuses} = await applyMapDocument(map, createDocument({projection: 'EPSG:4326'}));
 
         expect(warnings[0].message).toMatch(/draws the document in Web Mercator/);
+        expect(statuses).toEqual([{status: 'approximated', reason: expect.stringContaining('draws the document in Web Mercator')}]);
+    });
+
+    test('says nothing about Esri\'s and OSGeo\'s spellings of Web Mercator, which it draws as authored', async () => {
+        for (const projection of ['102100', 'EPSG:102100', 'EPSG:900913', 'EPSG:3857']) {
+            const {warnings, statuses} = await applyMapDocument(map, createDocument({projection}));
+
+            expect(warnings).toEqual([]);
+            expect(statuses).toEqual([]);
+        }
+    });
+
+    test('reports a layer it skipped in the layer states as well as in the warnings', async () => {
+        const doc = createDocument({layers: [{id: 'rivers', source: {type: 'local', name: 'rivers.shp'}}]});
+
+        const {layers, warnings} = await applyMapDocument(map, doc);
+
+        expect(layers).toMatchObject([{id: 'rivers', status: 'skipped'}]);
+        expect(warnings[0].message).toMatch(/rivers.shp/);
     });
 
     test('rejects a document that is not one', async () => {

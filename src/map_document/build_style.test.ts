@@ -297,8 +297,85 @@ describe('mergeMapDocument', () => {
 
         const {style} = mergeMapDocument(doc, {layerStyles});
 
-        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:points', 'coffee:halo', 'coffee:extra']);
+        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:points', 'coffee:halo']);
         expect((style.layers[0] as {paint: Record<string, unknown>}).paint['circle-color']).toBe('#00f');
+    });
+
+    test('merges an inline layer into the referenced one property by property', () => {
+        const doc = createDocument([createGeoJSONLayer('coffee', {
+            style: {
+                href: 'https://styles.example.com/coffee.json',
+                layers: [{id: 'points', type: 'circle', source: 'data', paint: {'circle-color': '#00f'}}]
+            }
+        })]);
+        const layerStyles = {
+            coffee: {
+                layers: [{
+                    id: 'points',
+                    type: 'circle',
+                    source: 'data',
+                    paint: {'circle-color': '#f00', 'circle-radius': 7}
+                } as LayerSpecification]
+            }
+        };
+
+        const {style} = mergeMapDocument(doc, {layerStyles});
+
+        expect((style.layers[0] as {paint: Record<string, unknown>}).paint).toEqual({'circle-color': '#00f', 'circle-radius': 7});
+    });
+
+    test('deletes the property an inline layer sets to null', () => {
+        const doc = createDocument([createGeoJSONLayer('coffee', {
+            style: {
+                href: 'https://styles.example.com/coffee.json',
+                layers: [{id: 'points', paint: {'circle-stroke-width': null}} as unknown as LayerSpecification]
+            }
+        })]);
+        const layerStyles = {
+            coffee: {
+                layers: [{
+                    id: 'points',
+                    type: 'circle',
+                    source: 'data',
+                    paint: {'circle-color': '#f00', 'circle-stroke-width': 2}
+                } as LayerSpecification]
+            }
+        };
+
+        const {style} = mergeMapDocument(doc, {layerStyles});
+
+        expect((style.layers[0] as {paint: Record<string, unknown>}).paint).toEqual({'circle-color': '#f00'});
+    });
+
+    test('ignores an inline layer whose id the referenced style does not contain', () => {
+        const doc = createDocument([createGeoJSONLayer('coffee', {
+            style: {
+                href: 'https://styles.example.com/coffee.json',
+                layers: [{id: 'roasters', type: 'circle', source: 'data'}]
+            }
+        })]);
+        const layerStyles = {
+            coffee: {layers: [{id: 'points', type: 'circle', source: 'data'} as LayerSpecification]}
+        };
+
+        const {style} = mergeMapDocument(doc, {layerStyles});
+
+        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:points']);
+    });
+
+    test('draws every inline layer of a style that references no stylesheet to patch', () => {
+        const doc = createDocument([createGeoJSONLayer('coffee', {
+            style: {
+                layers: [
+                    {id: 'points', type: 'circle', source: 'data'},
+                    {id: 'halo', type: 'circle', source: 'data'}
+                ]
+            }
+        })]);
+
+        const {style} = mergeMapDocument(doc);
+
+        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:points', 'coffee:halo']);
     });
 
     test('drops source-layer where the source is a single set of features', () => {
@@ -340,7 +417,8 @@ describe('mergeMapDocument', () => {
         const {style, layers, warnings} = mergeMapDocument(doc);
 
         expect(style.layers).toEqual([]);
-        expect(layers).toEqual([]);
+        expect(layers).toMatchObject([{id: 'coffee', status: 'skipped', styleLayerIds: [], visible: false}]);
+        expect(layers[0].reason).toMatch(/no `pmtiles` protocol is registered/);
         expect(warnings[0].message).toMatch(/no `pmtiles` protocol is registered/);
     });
 
@@ -355,6 +433,78 @@ describe('mergeMapDocument', () => {
 
         expect(style.sources.flood).toMatchObject({type: 'raster', url: 'cog://https://data.example.com/extent.tif'});
         expect(warnings[0].message).toMatch(/render parameters .* are not passed/);
+    });
+
+    test('names the render parameters it dropped and only the ones the source carries', () => {
+        registerProtocol('cog');
+        const doc = createDocument([{
+            id: 'flood',
+            source: {type: 'cog', href: 'https://data.example.com/extent.tif', bidx: [1], nodata: 0}
+        }]);
+
+        const {warnings} = mergeMapDocument(doc);
+
+        expect(warnings[0].message).toBe('The source\'s render parameters (`bidx`, `nodata`) are not passed to the `cog` protocol, so the layer is drawn with the protocol\'s own defaults.');
+    });
+
+    test('says nothing about render parameters a cog source does not carry', () => {
+        registerProtocol('cog');
+        const doc = createDocument([{id: 'flood', source: {type: 'cog', href: 'https://data.example.com/extent.tif'}}]);
+
+        const {layers, warnings} = mergeMapDocument(doc);
+
+        expect(warnings).toEqual([]);
+        expect(layers[0].status).toBe('loaded');
+    });
+
+    test('skips a cog in a CRS it cannot reproject, naming the CRS', () => {
+        registerProtocol('cog');
+        const doc = createDocument([{
+            id: 'elevation',
+            source: {type: 'cog', href: 'https://data.example.com/dem.tif', crs: 'EPSG:32633'}
+        }]);
+
+        const {style, layers, warnings} = mergeMapDocument(doc);
+
+        expect(style.layers).toEqual([]);
+        expect(layers[0]).toMatchObject({id: 'elevation', status: 'skipped'});
+        expect(warnings[0].message).toMatch(/`EPSG:32633`, which this renderer cannot reproject/);
+    });
+
+    test('draws a cog whose CRS it does not have to reproject, Esri\'s spelling of Web Mercator included', () => {
+        registerProtocol('cog');
+        const doc = createDocument([
+            {id: 'mercator', source: {type: 'cog', href: 'https://data.example.com/a.tif', crs: '102100'}},
+            {id: 'geographic', source: {type: 'cog', href: 'https://data.example.com/b.tif', crs: 'EPSG:4326'}},
+            {id: 'unstated', source: {type: 'cog', href: 'https://data.example.com/c.tif'}}
+        ]);
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers.map(layer => layer.status)).toEqual(['loaded', 'loaded', 'loaded']);
+    });
+
+    test('skips a local source, naming the file the reader would have to supply', () => {
+        const doc = createDocument([{id: 'rivers', source: {type: 'local', name: 'rivers.shp', size: 2847104}}]);
+
+        const {style, layers, warnings} = mergeMapDocument(doc);
+
+        expect(style.layers).toEqual([]);
+        expect(layers[0]).toMatchObject({id: 'rivers', status: 'skipped'});
+        expect(warnings[0].message).toMatch(/the local file `rivers.shp`, which the document does not carry/);
+    });
+
+    test('skips a source type it has never heard of rather than dropping the layer in silence', () => {
+        const doc = createDocument([{
+            id: 'mystery',
+            source: {type: 'quantized-mesh' as never, href: 'https://data.example.com/terrain'}
+        }]);
+
+        const {style, layers, warnings} = mergeMapDocument(doc);
+
+        expect(style.layers).toEqual([]);
+        expect(layers[0]).toMatchObject({id: 'mystery', status: 'skipped'});
+        expect(warnings[0].message).toBe('Skipped: `quantized-mesh` is not a source type this renderer knows.');
     });
 
     test('skips a cog when no cog protocol is registered', () => {
@@ -398,7 +548,7 @@ describe('mergeMapDocument', () => {
         expect(style.sources.counties).toEqual({type: 'vector', url: 'pmtiles://https://data.example.com/counties.pmtiles', attribution: undefined});
         expect(style.layers.map(layer => layer.id)).toEqual(['counties:income']);
         expect(layers.map(layer => layer.id)).toEqual(['counties']);
-        expect(warnings).toEqual([{layerId: 'counties', message: 'Drawn from the `pmtiles` delivery; `geoparquet` is not readable by MapLibre GL JS.'}]);
+        expect(warnings).toEqual([{layerId: 'counties', message: 'Drawn from the `pmtiles` delivery (purpose `faster`); `geoparquet` is not readable by MapLibre GL JS.'}]);
     });
 
     test('takes the chosen delivery\'s own fields, not the canonical source\'s', () => {
@@ -485,7 +635,71 @@ describe('mergeMapDocument', () => {
 
         const {style} = mergeMapDocument(doc);
 
-        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:fill', 'coffee:line', 'coffee:circle']);
+        expect(style.layers.map(layer => layer.id)).toEqual([
+            'coffee:default-fill', 'coffee:default-fill-outline', 'coffee:default-line', 'coffee:default-circle'
+        ]);
+    });
+
+    test('draws the default portrayal in the colours the specification fixes, outline and all', () => {
+        const doc = createDocument([{id: 'coffee', source: {type: 'geojson', data: {type: 'FeatureCollection', features: []}}}]);
+
+        const {style} = mergeMapDocument(doc);
+
+        expect(style.layers).toEqual([
+            {
+                id: 'coffee:default-fill',
+                type: 'fill',
+                source: 'coffee',
+                filter: ['==', ['geometry-type'], 'Polygon'],
+                paint: {'fill-color': '#4a6f8a', 'fill-opacity': 0.35}
+            },
+            {
+                id: 'coffee:default-fill-outline',
+                type: 'line',
+                source: 'coffee',
+                filter: ['==', ['geometry-type'], 'Polygon'],
+                layout: {'line-join': 'round'},
+                paint: {'line-color': '#2c4557', 'line-width': 1}
+            },
+            {
+                id: 'coffee:default-line',
+                type: 'line',
+                source: 'coffee',
+                filter: ['==', ['geometry-type'], 'LineString'],
+                layout: {'line-cap': 'round', 'line-join': 'round'},
+                paint: {'line-color': '#2c4557', 'line-width': 1.5}
+            },
+            {
+                id: 'coffee:default-circle',
+                type: 'circle',
+                source: 'coffee',
+                filter: ['==', ['geometry-type'], 'Point'],
+                paint: {'circle-color': '#4a6f8a', 'circle-radius': 4, 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 1}
+            }
+        ]);
+    });
+
+    test('gives a tiled data layer with no style the default portrayal once per named source-layer', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([{
+            id: 'places',
+            source: {
+                type: 'pmtiles',
+                href: 'https://data.example.com/places.pmtiles',
+                data_type: 'vector',
+                source_layers: ['parks', 'paths']
+            }
+        }]);
+
+        const {style, layers, warnings} = mergeMapDocument(doc);
+
+        expect(style.layers.map(layer => layer.id)).toEqual([
+            'places:parks:default-fill', 'places:parks:default-fill-outline', 'places:parks:default-line', 'places:parks:default-circle',
+            'places:paths:default-fill', 'places:paths:default-fill-outline', 'places:paths:default-line', 'places:paths:default-circle'
+        ]);
+        expect(style.layers.map(layer => layer['source-layer'])).toEqual(['parks', 'parks', 'parks', 'parks', 'paths', 'paths', 'paths', 'paths']);
+        expect(layers[0].status).toBe('loaded');
+        expect(warnings).toEqual([]);
     });
 
     test('skips a tiled data layer with no style, whose source-layers the document never names', () => {
@@ -567,6 +781,92 @@ describe('mergeMapDocument', () => {
         expect(layers[0].styleLayerIds).toEqual(['hillshade:shade']);
     });
 
+    test('drops the background layer of an embedded overlay style, which would cover the basemap', () => {
+        const basemapStyle = createBasemapStyle([{id: 'land', type: 'fill', source: 'basemap', 'source-layer': 'land'}]);
+        const doc = createDocument([{
+            id: 'weather',
+            source: {type: 'maplibre-style', href: 'https://styles.example.com/weather.json'}
+        }], {basemap: {id: 'basemap', source: {type: 'maplibre-style', href: 'https://basemap.example.com/style.json'}}});
+        const layerSourceStyles = {
+            weather: {
+                version: 8 as const,
+                sources: {radar: {type: 'raster' as const, tiles: ['https://radar.example.com/{z}/{x}/{y}.png']}},
+                layers: [
+                    {id: 'sky', type: 'background', paint: {'background-color': '#000'}} as LayerSpecification,
+                    {id: 'radar', type: 'raster', source: 'radar'} as LayerSpecification
+                ]
+            }
+        };
+
+        const {style, layers} = mergeMapDocument(doc, {basemapStyle, layerSourceStyles});
+
+        expect(style.layers.map(layer => layer.id)).toEqual(['land', 'weather:radar']);
+        expect(layers[0].styleLayerIds).toEqual(['weather:radar']);
+    });
+
+    test('surfaces a layer tooltip and highlight for the embedder to wire', () => {
+        const doc = createDocument([createGeoJSONLayer('coffee', {
+            popup: {attributes: ['name']},
+            tooltip: {attributes: ['name']},
+            highlight: true
+        })]);
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers[0]).toMatchObject({
+            popup: {attributes: ['name']},
+            tooltip: {attributes: ['name']},
+            highlight: true,
+            status: 'loaded'
+        });
+    });
+
+    test('leaves tooltip and highlight off a layer whose source delivers imagery', () => {
+        const doc = createDocument([{
+            id: 'satellite',
+            source: {type: 'xyz', href: 'https://tiles.example.com/{z}/{x}/{y}.webp', format: 'webp'},
+            tooltip: {attributes: ['name']},
+            highlight: true
+        }]);
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers[0].tooltip).toBeUndefined();
+        expect(layers[0].highlight).toBeUndefined();
+    });
+
+    test('reports a layer that was drawn as authored as loaded and one that was not as approximated', () => {
+        registerProtocol('pmtiles');
+        const doc = createDocument([
+            createGeoJSONLayer('coffee'),
+            {
+                id: 'counties',
+                source: {type: 'pmtiles', href: 'https://data.example.com/counties.pmtiles'},
+                style: {layers: [{id: 'fill', type: 'fill', source: 'data', 'source-layer': 'counties'}]}
+            }
+        ]);
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers[0]).toMatchObject({id: 'coffee', status: 'loaded'});
+        expect(layers[0].reason).toBeUndefined();
+        expect(layers[1].status).toBe('approximated');
+        expect(layers[1].reason).toMatch(/has no `data_type`/);
+    });
+
+    test('tells a layer the reader turned off from one whose group gave the slot away', () => {
+        const doc = createDocument([
+            createGeoJSONLayer('coffee', {visible: false}),
+            createGeoJSONLayer('roads', {group: 'base'}),
+            createGeoJSONLayer('paths', {group: 'base'})
+        ], {groups: [{id: 'base', visibility_mode: 'exclusive'}]});
+
+        const {layers} = mergeMapDocument(doc);
+
+        expect(layers.map(layer => layer.status)).toEqual(['hidden', 'hidden-by-group', 'loaded']);
+        expect(layers[1].reason).toBe('`paths` is the visible member of group `base`.');
+    });
+
     test('writes the maplibre extension fields into the style', () => {
         const doc = createDocument([], {
             'maplibre:light': {intensity: 0.2},
@@ -611,6 +911,32 @@ describe('mergeMapDocument', () => {
 });
 
 describe('labelBoundaryIndex', () => {
+    test('prefers a declared boundary to the text-field heuristic, wherever it sits', () => {
+        const layers = [
+            {id: 'background', type: 'background'},
+            {id: 'cng:label-boundary', type: 'symbol', source: 'basemap', 'source-layer': 'place', layout: {visibility: 'none'}},
+            {id: 'shields', type: 'symbol', layout: {'text-field': '{ref}'}},
+            {id: 'labels', type: 'symbol', layout: {'text-field': '{name}'}}
+        ] as LayerSpecification[];
+
+        expect(labelBoundaryIndex(layers)).toBe(1);
+    });
+
+    test('inserts a below-labels overlay immediately before a declared boundary', () => {
+        const basemapStyle = createBasemapStyle([
+            {id: 'land', type: 'fill', source: 'basemap', 'source-layer': 'land'},
+            {id: 'cng:label-boundary', type: 'symbol', source: 'basemap', 'source-layer': 'place', layout: {visibility: 'none'}},
+            {id: 'place-labels', type: 'symbol', source: 'basemap', layout: {'text-field': '{name}'}}
+        ]);
+        const doc = createDocument([createGeoJSONLayer('coffee')], {
+            basemap: {id: 'basemap', source: {type: 'maplibre-style', href: 'https://basemap.example.com/style.json'}}
+        });
+
+        const {style} = mergeMapDocument(doc, {basemapStyle});
+
+        expect(style.layers.map(layer => layer.id)).toEqual(['land', 'coffee:points', 'cng:label-boundary', 'place-labels']);
+    });
+
     test('prefers a symbol layer that draws text over an earlier one that does not', () => {
         const layers = [
             {id: 'background', type: 'background'},
@@ -742,6 +1068,8 @@ describe('buildMapDocumentStyle', () => {
 
         expect(warnings[0].layerId).toBe('coffee');
         expect(warnings[0].message).toMatch(/could not be loaded/);
-        expect(style.layers.map(layer => layer.id)).toEqual(['coffee:fill', 'coffee:line', 'coffee:circle', 'tea:points']);
+        expect(style.layers.map(layer => layer.id)).toEqual([
+            'coffee:default-fill', 'coffee:default-fill-outline', 'coffee:default-line', 'coffee:default-circle', 'tea:points'
+        ]);
     });
 });

@@ -249,6 +249,9 @@
         input.type = group?.visibility_mode === 'exclusive' ? 'radio' : 'checkbox';
         input.name = group ? `group-${group.id}` : layer.id;
         input.checked = layer.visible;
+        // A skipped layer comes back in the states so that it can be named; there is nothing to toggle.
+        input.disabled = layer.status === 'skipped';
+        if (layer.reason) label.title = layer.reason;
         input.addEventListener('change', () => {
             if (group?.visibility_mode === 'exclusive') {
                 for (const sibling of current.layers.filter(candidate => candidate.group === group.id)) {
@@ -259,7 +262,7 @@
             }
             renderLegend(current);
         });
-        label.append(input, ` ${layer.title}`);
+        label.append(input, ` ${layer.title}${layer.status === 'skipped' ? ' (skipped)' : ''}`);
         return label;
     }
 
